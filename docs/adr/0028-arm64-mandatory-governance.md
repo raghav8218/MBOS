@@ -39,21 +39,29 @@ With persons (ADR-0027) a second, authenticated person can be the approver.
    approval stale (`Conflict`) and asks for a new review. Replay refuses a `Decide` whose
    baseline is not the head before it, as for `ApprovedText`.
 5. **Escape.** If a governed document has fewer than two enabled approvers (an
-   administrator disabled one), its owner may end governance directly; otherwise ending
-   it is itself a proposal.
+   administrator disabled one, possibly the owner), a remaining approver may end
+   governance directly; otherwise ending it is itself a proposal (any writer may file it).
 6. **Desktop.** Saving a governed document in the Editor records a proposal (modeld turns
    the write into `Propose`; the client sees `Failure::Proposed(n)`) and says so. In
    Documents, the owner turns approval on from the header (check icon); the same button
    lists pending proposals: the proposer may withdraw theirs, another approver reviews the
-   text and impact, then approves or refuses. The header shows "Requires approval" and the
-   number of pending proposals.
+   text from its first difference with the current revision (old and new length, impact),
+   then approves or refuses; a text longer than one reply (48 KiB) can only be refused
+   there. Decisions come only from broad write channels (never read-only or object
+   ones). The header shows "Requires approval" and the number of pending proposals.
 
 ## Consequences
 
-- A governed document's text changes only with two persons' consent, recorded in the
-  journal with both principals, the reason and the baseline.
-- Residual: the approver sees the first 48 KiB of a proposed text in the review dialog
-  (the digest covers all of it); properties, types and files of a governed document are
-  frozen rather than proposable; persons are as strong as their passwords and the
-  compositor's binding (ADR-0027); the AI agent has no approval right (it binds no
-  person); the legacy role channels stay for ungoverned documents.
+- A governed document's text changes only with two persons' consent (against
+  non-administrators; see below), recorded in the journal with both principals, the
+  reason and the baseline.
+- Residual, not closed: approval is not a trusted path: any app holding the approver's
+  broad write channel can review and approve (no compositor-confirmed consent); an
+  administrator who owns a governed document can disable the other approver (or create
+  an account) and then end governance alone, so two-person control holds only against
+  non-administrators; the review dialog shows 400 characters around the first change,
+  not a full diff; readers see each proposal's proposer and reason; proposal numbers are
+  global (activity on other documents shows in them); properties, types and files of a
+  governed document are frozen rather than proposable; persons are as strong as their
+  passwords and the compositor's binding (ADR-0027); the AI agent binds no person; the
+  legacy role channels stay for ungoverned documents.

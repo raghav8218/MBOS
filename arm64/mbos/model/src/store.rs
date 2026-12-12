@@ -928,14 +928,22 @@ impl Store {
         };
         match change {
             Change::Govern { id, on } => {
-                if self.owner(*id).ok_or(Error::NotFound)? != by || !self.acl.enforced() {
+                let owner = self.owner(*id).ok_or(Error::NotFound)?;
+                if !self.acl.enforced() {
                     return Err(Error::Denied);
                 }
                 if g.is_governed(*id) == *on {
                     return Err(Error::Malformed);
                 }
-                // On: someone else must be able to approve. Off: only when no one can.
-                if (self.approvers(*id) >= 2) != *on {
+                // On: the owner, when someone else can approve. Off directly: only when no
+                // one else can, by a remaining approver (the owner may be disabled).
+                let approvers = self.approvers(*id);
+                let allowed = if *on {
+                    by == owner && approvers >= 2
+                } else {
+                    approvers < 2 && writer(*id)
+                };
+                if !allowed {
                     return Err(Error::Denied);
                 }
             }
@@ -1000,6 +1008,12 @@ impl Store {
             .filter(|((i, p), edit)| *i == id && **edit && enabled(p))
             .map(|((_, p), _)| *p);
         owner.chain(edits).count()
+    }
+
+    /// The projection budget spent so far (tests).
+    #[cfg(test)]
+    pub(crate) fn projected(&self) -> usize {
+        self.projected_bytes
     }
 
     /// The principal of the object's first revision: its owner, which never changes.
@@ -1085,8 +1099,26 @@ impl Store {
             | Change::LoginFailed { .. } => 0,
             Change::Govern { .. } => 64,
             Change::Propose { text, .. } => 512 + MAX_NAME + text.len(),
-            // The proposal's text was charged when proposed.
-            Change::Decide { .. } => revision_cost(0, &Properties::new(), None) + MAX_NAME + 64,
+            // The proposal's text was charged when proposed; an applied one copies the
+            // current fields and type into the new revision, as a revision does.
+            Change::Decide {
+                proposal,
+                approve: true,
+                ..
+            } => {
+                let latest = self
+                    .governance
+                    .pending
+                    .get(proposal)
+                    .filter(|p| p.base != 0)
+                    .and_then(|p| self.get(p.id))
+                    .map(|o| o.latest());
+                let none = Properties::new();
+                let (properties, schema) =
+                    latest.map_or((&none, None), |r| (&r.properties, r.schema.as_ref()));
+                revision_cost(0, properties, schema) + MAX_NAME + 64
+            }
+            Change::Decide { .. } => 64,
         };
         Ok(cost)
     }

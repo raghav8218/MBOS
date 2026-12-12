@@ -465,8 +465,8 @@ struct Explorer {
     /// The selected document requires approval, and its pending proposals (ADR-0028).
     governed: bool,
     proposals: Vec<mbos_client::model::proto::Pending>,
-    /// The proposal being decided: number, reviewed digest (none: one's own, to withdraw).
-    deciding: Option<(u64, Option<[u8; 32]>)>,
+    /// The proposal being decided: number, reviewed digest (none: refuse only), one's own.
+    deciding: Option<(u64, Option<[u8; 32]>, bool)>,
 }
 
 impl Explorer {
@@ -998,7 +998,7 @@ impl Explorer {
             return;
         };
         if p.by == self.me {
-            self.deciding = Some((p.proposal, None));
+            self.deciding = Some((p.proposal, None, true));
             return self.dialogs.message(
                 ui,
                 MessageBox::new(
@@ -1019,42 +1019,74 @@ impl Explorer {
             Err(f) => return self.say(ui, &describe(f)),
         };
         println!("objects: reviewing proposal {} by {}", p.proposal, p.name);
+        // The dialog shows where the text changes; a text longer than one reply cannot be
+        // shown whole, so it can only be refused here (I3 of the review of ADR-0028).
+        let whole = r.text.len() + 4 <= mbos_client::model::proto::CHUNK;
         let what = if r.base == 0 {
             "End the approval requirement: changes are saved directly again.".into()
+        } else if !whole {
+            "The proposed text is too long to review here (over 48 KiB): refuse it, or ask for a shorter change.".into()
         } else {
-            let mut excerpt: String = r.text.chars().take(400).collect();
-            if excerpt.len() < r.text.len() {
-                excerpt.push('\u{2026}');
+            let current = self.read(ui, r.id, r.base).unwrap_or_default();
+            let (old, new) = (current.chars().count(), r.text.chars().count());
+            match mbos_client::model::governance::first_difference(&current, &r.text) {
+                None => "The same text as now.".into(),
+                Some(at) => {
+                    let start = at.saturating_sub(80);
+                    let mut excerpt: String = r.text.chars().skip(start).take(400).collect();
+                    if start > 0 {
+                        excerpt.insert(0, '\u{2026}');
+                    }
+                    if start + 400 < new {
+                        excerpt.push('\u{2026}');
+                    }
+                    let impact = match r.impact.len() {
+                        0 => String::new(),
+                        1 => "\n\nIt affects 1 document that uses it.".into(),
+                        n => format!("\n\nIt affects {n} documents that use it."),
+                    };
+                    format!(
+                        "Revision {}: {old} to {new} characters, changed from character {}:\n\n{excerpt}{impact}",
+                        r.base + 1,
+                        at + 1
+                    )
+                }
             }
-            let impact = match r.impact.len() {
-                0 => String::new(),
-                1 => "\n\nIt affects 1 document that uses it.".into(),
-                n => format!("\n\nIt affects {n} documents that use it."),
-            };
-            format!("New text of revision {}:\n\n{excerpt}{impact}", r.base + 1)
         };
         let reason = if p.reason.is_empty() {
             String::new()
         } else {
             format!("\u{201c}{}\u{201d}\n\n", p.reason)
         };
-        self.deciding = Some((p.proposal, Some(r.digest)));
+        self.deciding = Some((p.proposal, whole.then_some(r.digest), false));
         self.dialogs.message(
             ui,
-            MessageBox::new(
-                &format!("Proposal by {}", p.name),
-                &format!("{reason}{what}"),
-            )
-            .icon(Icon::Check)
-            .button("Approve")
-            .destructive("Refuse")
-            .cancel("Cancel"),
+            if whole {
+                MessageBox::new(
+                    &format!("Proposal by {}", p.name),
+                    &format!("{reason}{what}"),
+                )
+                .icon(Icon::Check)
+                .button("Approve")
+                .destructive("Refuse")
+                .cancel("Cancel")
+            } else {
+                // Refuse is the only answer: no digest is kept, so it cannot approve.
+                MessageBox::new(
+                    &format!("Proposal by {}", p.name),
+                    &format!("{reason}{what}"),
+                )
+                .icon(Icon::Warning)
+                .destructive("Refuse")
+                .cancel("Cancel")
+            },
             Msg::Decision,
         );
     }
 
     fn decide(&mut self, ui: &mut Ui<Msg>, answer: Option<usize>) {
-        let (Some((n, digest)), Some(answer), Some(id)) = (self.deciding.take(), answer, self.id)
+        let (Some((n, digest, own)), Some(answer), Some(id)) =
+            (self.deciding.take(), answer, self.id)
         else {
             return;
         };
@@ -1063,13 +1095,9 @@ impl Explorer {
         };
         let r = match (digest, answer) {
             (Some(d), 0) => c.approve(n, d).map(|()| "Approved"),
-            _ => c.refuse(n).map(|()| {
-                if digest.is_none() {
-                    "Withdrawn"
-                } else {
-                    "Refused"
-                }
-            }),
+            _ => c
+                .refuse(n)
+                .map(|()| if own { "Withdrawn" } else { "Refused" }),
         };
         match r {
             Ok(done) => {

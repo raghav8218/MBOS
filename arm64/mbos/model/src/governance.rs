@@ -41,6 +41,21 @@ impl Governance {
     }
 }
 
+/// The index (in characters) of the first character where `proposed` differs from
+/// `current`, or `None` when they are equal: where a reviewer should start reading.
+pub fn first_difference(current: &str, proposed: &str) -> Option<usize> {
+    let mut a = current.chars();
+    let mut b = proposed.chars();
+    let mut i = 0;
+    loop {
+        match (a.next(), b.next()) {
+            (None, None) => return None,
+            (x, y) if x != y => return Some(i),
+            _ => i += 1,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -405,5 +420,83 @@ mod tests {
         }
         assert_eq!(s.governance.pending.len(), 2);
         assert_eq!(s.governance.last, n + 1);
+    }
+
+    #[test]
+    fn a_disabled_owner_does_not_freeze_the_document() {
+        let mut s = Store::default();
+        s.apply(rec(SYSTEM, account(ANNA, "Anna", true))).unwrap();
+        s.apply(rec(ANNA, account(BRUNO, "Bruno", false))).unwrap();
+        s.apply(rec(ANNA, account(CARLA, "Carla", false))).unwrap();
+        let id = s.next_id();
+        let create = Change::Create {
+            id,
+            name: "Diario".into(),
+            text: "v1".into(),
+        };
+        s.apply(rec(BRUNO, create)).unwrap();
+        s.apply(rec(
+            BRUNO,
+            Change::Share {
+                id,
+                to: CARLA,
+                edit: true,
+            },
+        ))
+        .unwrap();
+        s.apply(rec(BRUNO, Change::Govern { id, on: true }))
+            .unwrap();
+        s.apply(rec(ANNA, Change::Disable { principal: BRUNO }))
+            .unwrap();
+        let off = Change::Govern { id, on: false };
+        assert_eq!(
+            s.apply(rec(ANNA, off.clone())),
+            Err(Error::Denied),
+            "not an approver"
+        );
+        s.apply(rec(CARLA, off)).unwrap();
+        assert!(!s.governance.is_governed(id), "the last approver ends it");
+    }
+
+    #[test]
+    fn an_approval_is_charged_like_the_revision_it_makes() {
+        let (mut s, id) = shared();
+        let big: crate::semantic::Properties = (0..30)
+            .map(|i| {
+                (
+                    alloc::format!("k{i}"),
+                    crate::semantic::Value::Text("x".repeat(1000)),
+                )
+            })
+            .collect();
+        s.apply(rec(
+            ANNA,
+            Change::Properties {
+                id,
+                base: 1,
+                properties: big,
+            },
+        ))
+        .unwrap();
+        s.apply(rec(ANNA, Change::Govern { id, on: true })).unwrap();
+        let n = propose(&mut s, BRUNO, id, 2, "v1").unwrap();
+        let before = s.projected();
+        decide(&mut s, ANNA, n, true).unwrap();
+        assert!(
+            s.projected() - before > 30_000,
+            "the copied fields are charged"
+        );
+    }
+
+    #[test]
+    fn where_a_proposed_text_first_differs() {
+        assert_eq!(first_difference("abc", "abc"), None);
+        assert_eq!(first_difference("abc", "abd"), Some(2));
+        assert_eq!(first_difference("ab", "abc"), Some(2));
+        assert_eq!(
+            first_difference("caffè!", "caffé!"),
+            Some(4),
+            "chars, not bytes"
+        );
     }
 }

@@ -2491,6 +2491,14 @@ fn persons_governance(t: &mut T, ctl: &Control) {
         return;
     };
     t.check(refused(&c.refuse(n3)), "a reader cannot refuse");
+    // A read-only channel of an approver (what Thread gets) decides nothing (TA-6).
+    let ro = a.delegate_read().map(Client::from_handle);
+    t.check(
+        ro.is_ok_and(|mut ro| {
+            refused(&ro.refuse(n3)) && refused(&ro.review(n3)) && refused(&ro.govern(id, false))
+        }),
+        "an approver's read-only channel cannot refuse, review or govern",
+    );
     t.check(b.refuse(n3).is_ok(), "Bruno withdraws his proposal");
     let Err(Failure::Proposed(n4)) = a.govern(id, false) else {
         t.check(false, "ending approval is a proposal");

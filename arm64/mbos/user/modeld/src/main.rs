@@ -871,7 +871,8 @@ impl Service {
                 Ok(Reply::Committed { id, rev })
             }
             Request::RefuseProposal { proposal } => {
-                if s.object.is_some() || s.governance != 0 || !self.live(s) {
+                // A decision is a write: never from a read-only channel (TA-6).
+                if s.object.is_some() || s.governance != 0 || !self.writer(s) {
                     return Err(Error::Denied);
                 }
                 self.commit(Record {

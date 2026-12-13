@@ -235,6 +235,21 @@ pub enum Request {
     },
     /// The person this channel acts for. Answered by `Me`.
     WhoAmI,
+    /// The owner makes `id` require approval (ADR-0028), or ends it: directly when no one
+    /// else could approve (`Committed`), otherwise as a proposal (`Proposed`).
+    Govern {
+        id: u64,
+        on: bool,
+    },
+    /// Whether `id` requires approval, and its pending proposals. Answered by `Proposals`.
+    Proposals {
+        id: u64,
+    },
+    /// An approver refuses a pending proposal, or its proposer withdraws it. Answered by
+    /// `Done`. (A person reviews with `ReviewProposal` and approves with `ApproveProposal`.)
+    RefuseProposal {
+        proposal: u64,
+    },
     /// The journal's bytes from `offset` (a backup; needs the backup grant). The journal
     /// only grows, so parts read against the `total` of the first reply fit together.
     Backup {
@@ -410,6 +425,24 @@ pub enum Reply {
         name: String,
         admin: bool,
     },
+    /// The change was recorded as proposal `proposal`, waiting for approval (ADR-0028).
+    Proposed {
+        proposal: u64,
+    },
+    Proposals {
+        governed: bool,
+        pending: Vec<Pending>,
+    },
+}
+
+/// A pending proposal as listed: `base` 0 proposes to stop requiring approval.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Pending {
+    pub proposal: u64,
+    pub by: u32,
+    pub name: String,
+    pub base: u64,
+    pub reason: String,
 }
 
 fn flag(b: u8) -> Result<bool, Error> {
@@ -511,6 +544,9 @@ impl Request {
             Request::AddAccount { name, password } => w.u8(36).str(name).str(password),
             Request::ChangePassword { old, new } => w.u8(37).str(old).str(new),
             Request::WhoAmI => w.u8(38),
+            Request::Govern { id, on } => w.u8(39).u64(*id).u8(*on as u8),
+            Request::Proposals { id } => w.u8(40).u64(*id),
+            Request::RefuseProposal { proposal } => w.u8(41).u64(*proposal),
             Request::Backup { offset } => w.u8(12).u64(*offset),
             Request::RestoreBackup { path, head } => w.u8(13).str(path).bytes(head),
         };
@@ -661,6 +697,12 @@ impl Request {
                 new: r.str(crate::password::MAX_PASSWORD)?,
             },
             38 => Request::WhoAmI,
+            39 => Request::Govern {
+                id: r.u64()?,
+                on: flag(r.u8()?)?,
+            },
+            40 => Request::Proposals { id: r.u64()? },
+            41 => Request::RefuseProposal { proposal: r.u64()? },
             12 => Request::Backup { offset: r.u64()? },
             13 => Request::RestoreBackup {
                 path: r.str(crate::MAX_PATH)?,
@@ -894,6 +936,19 @@ impl Reply {
             } => {
                 w.u8(25).u32(*principal).str(name).u8(*admin as u8);
             }
+            Reply::Proposed { proposal } => {
+                w.u8(26).u64(*proposal);
+            }
+            Reply::Proposals { governed, pending } => {
+                w.u8(27).u8(*governed as u8).u32(pending.len() as u32);
+                for p in pending {
+                    w.u64(p.proposal)
+                        .u32(p.by)
+                        .str(&p.name)
+                        .u64(p.base)
+                        .str(&p.reason);
+                }
+            }
         }
         w.0
     }
@@ -1041,6 +1096,22 @@ impl Reply {
                 name: r.str(crate::acl::MAX_PERSON)?,
                 admin: flag(r.u8()?)?,
             },
+            26 => Reply::Proposed { proposal: r.u64()? },
+            27 => {
+                let governed = flag(r.u8()?)?;
+                let n = count(&mut r)?;
+                let mut pending = Vec::with_capacity(n);
+                for _ in 0..n {
+                    pending.push(Pending {
+                        proposal: r.u64()?,
+                        by: r.u32()?,
+                        name: r.str(crate::acl::MAX_PERSON)?,
+                        base: r.u64()?,
+                        reason: r.str(MAX_NAME)?,
+                    });
+                }
+                Reply::Proposals { governed, pending }
+            }
             12 => {
                 let n = count(&mut r)?;
                 let mut edges = Vec::with_capacity(n);
@@ -1729,6 +1800,33 @@ mod semantic_wire_tests {
             ),
             Err(Error::Malformed)
         );
+    }
+
+    #[test]
+    fn governance_messages_round_trip() {
+        for req in [
+            Request::Govern { id: 4, on: true },
+            Request::Govern { id: 4, on: false },
+            Request::Proposals { id: 4 },
+            Request::RefuseProposal { proposal: 9 },
+        ] {
+            assert_eq!(Request::decode(&req.encode(5)), Ok((5, req)));
+        }
+        for rep in [
+            Reply::Proposed { proposal: 9 },
+            Reply::Proposals {
+                governed: true,
+                pending: alloc::vec![Pending {
+                    proposal: 9,
+                    by: 1001,
+                    name: "Bruno".into(),
+                    base: 0,
+                    reason: "fine".into(),
+                }],
+            },
+        ] {
+            assert_eq!(Reply::decode(&rep.encode(6)), Ok((6, rep)));
+        }
     }
 
     #[test]

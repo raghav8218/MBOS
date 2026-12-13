@@ -438,6 +438,78 @@ fn persons(s: &mut Session, r: &mut Report, out: &Path) -> Result<(), String> {
     s.type_text("private")?;
     wait(s, r, "objects: search \"private\": 0 matches");
     evidence(s, r, "mbos-31-bruno-documents", out)?;
+    governed(s, r, out)
+}
+
+/// Mandatory governance (ADR-0028), continuing `persons` (Bruno logged in): Tester makes
+/// "Contratto", lets Bruno edit it and requires approval; Bruno's save becomes a proposal;
+/// Tester reviews and approves it.
+fn governed(s: &mut Session, r: &mut Report, out: &Path) -> Result<(), String> {
+    let mark = s.position();
+    sign_in(s, false)?;
+    s.rewind(mark);
+    wait(s, r, "compositor: session of 1001 ended");
+    launch(s, "docu")?;
+    wait(s, r, "objects: window shown");
+    let docs = new_window(s, "Documents", &[])?;
+    s.chord(&["ctrl", "n"])?;
+    s.type_text("Contratto")?;
+    s.chord(&["ret"])?;
+    wait(s, r, "\"Contratto\" at revision 1");
+    new_window(s, "Editor", &[&docs.id])?;
+    s.chord(&["alt", "f4"])?;
+    sleep(1200);
+    // Only Bruno to share with: straight to the access question. Tab goes left to right
+    // from Cancel: the third is "Can edit".
+    s.chord(&["ctrl", "u"])?;
+    sleep(1200);
+    for _ in 0..3 {
+        s.chord(&["tab"])?;
+    }
+    s.chord(&["ret"])?;
+    wait(s, r, "with 1001: 1");
+    s.chord(&["ctrl", "p"])?;
+    sleep(1200);
+    s.chord(&["ret"])?;
+    wait(s, r, "objects: approval of object");
+    evidence(s, r, "mbos-32-requires-approval", out)?;
+    // Bruno edits it: the save is a proposal.
+    let mark = s.position();
+    sign_in_as(s, "Bruno", "bruno-password", false, 1001)?;
+    s.rewind(mark);
+    launch(s, "docu")?;
+    wait(s, r, "objects: window shown");
+    let docs = new_window(s, "Documents", &[])?;
+    s.chord(&["ctrl", "f"])?;
+    s.type_text("Contratto")?;
+    wait(s, r, "objects: search \"Contratto\": 1 matches");
+    s.chord(&["ctrl", "o"])?;
+    wait(s, r, "\"Contratto\" at revision 1");
+    new_window(s, "Editor", &[&docs.id])?;
+    s.chord(&["ctrl", "end"])?;
+    s.type_text(" Bruno's clause.")?;
+    s.chord(&["ctrl", "s"])?;
+    wait(s, r, "as proposal 1");
+    evidence(s, r, "mbos-33-proposed", out)?;
+    // Tester reviews and approves it.
+    let mark = s.position();
+    sign_in(s, false)?;
+    s.rewind(mark);
+    launch(s, "docu")?;
+    wait(s, r, "objects: window shown");
+    new_window(s, "Documents", &[])?;
+    s.chord(&["ctrl", "f"])?;
+    s.type_text("Contratto")?;
+    wait(s, r, "objects: search \"Contratto\": 1 matches");
+    s.chord(&["ctrl", "p"])?;
+    sleep(1200);
+    s.chord(&["ret"])?;
+    wait(s, r, "objects: reviewing proposal 1 by Bruno");
+    evidence(s, r, "mbos-34-review", out)?;
+    s.chord(&["ret"])?;
+    wait(s, r, "objects: proposal 1 approved");
+    wait(s, r, "revision 2 of 2");
+    evidence(s, r, "mbos-35-approved", out)?;
     Ok(())
 }
 

@@ -286,3 +286,36 @@ index 221daef..2e24c67 100644
  /// Starts an app: `command` is a path followed by whitespace-separated arguments; `caps` are
  /// passed as startup handles.
  fn launch(command: &str, caps: Vec<Handle>) {
+diff --git a/user/editor/src/main.rs b/user/editor/src/main.rs
+index e2a1a7f..c61f92a 100644
+--- a/user/editor/src/main.rs
++++ b/user/editor/src/main.rs
+@@ -530,6 +530,20 @@ impl Editor {
+                 println!("editor: saved object {} as revision {}", id, rev);
+                 true
+             }
++            // A document that requires approval (ADR-0028): kept as a proposal, the
++            // document unchanged until another person approves it in Documents.
++            Err(Failure::Proposed(n)) => {
++                self.doc.saved_rev = ui.text_revision(self.area);
++                ui.text_break_undo(self.area);
++                self.say(ui, "Proposed: waiting for approval");
++                println!("editor: object {} proposed as proposal {}", id, n);
++                self.info(
++                    ui,
++                    "Waiting for approval",
++                    &format!("“{}” requires approval: your text is kept as a proposal, and the document changes when another person approves it in Documents.", self.name()),
++                );
++                true
++            }
+             Err(Failure::Service(ModelError::Conflict)) => {
+                 println!(
+                     "editor: save of object {} refused: stale revision {}",
+@@ -1349,6 +1363,7 @@ fn model_error(f: Option<mbos_client::Failure>) -> String {
+             "the document store restarted: open the document again from Documents (your text is still here)".into()
+         }
+         Some(Failure::Protocol) | None => "unexpected answer from the document store".into(),
++        Some(Failure::Proposed(_)) => "it waits for approval".into(),
+     }
+ }
+ 

@@ -80,6 +80,10 @@ check("fs: model store opened by pid" in text, "the kernel logged the store's on
 check("modeld: restored " in text and "init: /bin/modeld exited with 0, restarting" in text,
       "first boot: a restored backup restarts the service")
 check(text.count("init: started /bin/modeld") == 2, "first boot: init started the service twice")
+# The guest's wall clock starts from the PL031 RTC, whole seconds: a boot started within a
+# second of the previous one's last record can stamp earlier than it (rightly marked as an
+# anomaly). The check below is about a clock that moves forward, so leave a clear gap.
+time.sleep(2)
 text = phase("second")
 want = 2 * guide + 1 + 22 + 5 + 81
 check(f"modeld: ready, {want} records" in text, f"second boot: {want} records replayed (guide, 1 guide links record, 5 revisions, 5 attribute changes, 5 large-document revisions, 4 semantic graph records, 3 governed records, 5 read-delegation records, H3 notification object: 1 create + 80 revisions)")
@@ -174,6 +178,9 @@ if os.path.exists(img):
 phase("persons")
 text = phase("persons-again")
 check("logged in" not in text, "persons-again: no login happened")
+# Mandatory governance (ADR-0028) between those persons, across a reboot.
+phase("governance")
+phase("governance-again")
 
 if failures:
     print(f"MBOS MODEL ACCEPTANCE FAIL ({len(failures)})")

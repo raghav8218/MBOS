@@ -31,14 +31,17 @@ fn target(change: &Change) -> u64 {
         | Change::ApprovedText { id, .. }
         | Change::Bytes { id, .. }
         | Change::Share { id, .. }
-        | Change::Unshare { id, .. } => *id,
+        | Change::Unshare { id, .. }
+        | Change::Govern { id, .. }
+        | Change::Propose { id, .. } => *id,
         // Person records name no object; they are never previewed.
         Change::Account { .. }
         | Change::Password { .. }
         | Change::Disable { .. }
         | Change::Login { .. }
         | Change::Logout { .. }
-        | Change::LoginFailed { .. } => 0,
+        | Change::LoginFailed { .. }
+        | Change::Decide { .. } => 0,
     }
 }
 

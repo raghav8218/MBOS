@@ -518,10 +518,15 @@ impl Service {
         }
         rec.stamp = Some(stamp);
         self.store.check(&rec)?;
-        if let Change::ApprovedText { baseline, .. } = &rec.change {
-            if *baseline != self.head {
-                return Err(Error::Conflict);
-            }
+        if let Change::ApprovedText { baseline, .. }
+        | Change::Decide {
+            approve: true,
+            baseline,
+            ..
+        } = &rec.change
+            && *baseline != self.head
+        {
+            return Err(Error::Conflict);
         }
         let (bytes, head) = journal::frame(&self.head, &rec);
         if !journal_room(self.end, bytes.len()) {
@@ -846,6 +851,94 @@ impl Service {
                     .retain(|_, p| p.who.session.principal != s.session.principal);
                 self.pending.insert(proposal, pending);
                 Ok(reply)
+            }
+            Request::ReviewProposal { proposal } if s.governance == 0 => self.review(s, proposal),
+            Request::ApproveProposal { proposal, digest } if s.governance == 0 => {
+                self.review(s, proposal)?;
+                if self.candidate(proposal)? != digest {
+                    return Err(Error::Conflict);
+                }
+                let baseline = self.head;
+                let (id, rev) = self.commit(Record {
+                    stamp: None,
+                    principal: s.session.principal,
+                    change: Change::Decide {
+                        proposal,
+                        approve: true,
+                        baseline,
+                    },
+                })?;
+                Ok(Reply::Committed { id, rev })
+            }
+            Request::RefuseProposal { proposal } => {
+                // A decision is a write: never from a read-only channel (TA-6).
+                if s.object.is_some() || s.governance != 0 || !self.writer(s) {
+                    return Err(Error::Denied);
+                }
+                self.commit(Record {
+                    stamp: None,
+                    principal: s.session.principal,
+                    change: Change::Decide {
+                        proposal,
+                        approve: false,
+                        baseline: [0; 32],
+                    },
+                })?;
+                Ok(Reply::Done)
+            }
+            Request::Govern { id, on } => {
+                if s.object.is_some() || s.governance != 0 || !self.may(s, id, Operation::Write) {
+                    return Err(Error::Denied);
+                }
+                // Ending it while someone else could approve is itself a proposal.
+                let change = if on || self.store.approvers(id) < 2 {
+                    Change::Govern { id, on }
+                } else {
+                    Change::Propose {
+                        id,
+                        base: 0,
+                        text: Default::default(),
+                        reason: self.why.1.clone(),
+                    }
+                };
+                let proposed = matches!(change, Change::Propose { .. });
+                let (id, rev) = self.commit(Record {
+                    stamp: None,
+                    principal: s.session.principal,
+                    change,
+                })?;
+                Ok(if proposed {
+                    Reply::Proposed { proposal: rev }
+                } else {
+                    Reply::Committed { id, rev }
+                })
+            }
+            Request::Proposals { id } => {
+                if !self.may(s, id, Operation::Read) {
+                    return Err(Error::Denied);
+                }
+                let g = &self.store.governance;
+                let acl = &self.store.acl;
+                let pending = g
+                    .pending
+                    .iter()
+                    .filter(|(_, p)| p.id == id)
+                    .map(|(&proposal, p)| mbos_model::proto::Pending {
+                        proposal,
+                        by: p.by,
+                        name: acl
+                            .accounts
+                            .get(&p.by)
+                            .map_or("", |a| a.name.as_str())
+                            .into(),
+                        base: p.base,
+                        reason: p.reason.clone(),
+                    })
+                    .collect();
+                Ok(Reply::Proposals {
+                    governed: g.is_governed(id),
+                    pending,
+                })
             }
             Request::ReviewProposal { proposal } => {
                 if s.governance != 2 || !self.live(s) {
@@ -1340,17 +1433,33 @@ impl Service {
                     },
                     current,
                 )?;
-                let (id, rev) = self.commit(Record {
-                    stamp: None,
-                    principal: s.session.principal,
-                    change: Change::Revise {
+                // A governed document's new text waits for another person (ADR-0028).
+                let change = if self.store.governance.is_governed(id) {
+                    Change::Propose {
+                        id,
+                        base,
+                        text,
+                        reason: self.why.1.clone(),
+                    }
+                } else {
+                    Change::Revise {
                         id,
                         base,
                         text,
                         restored_from: 0,
-                    },
+                    }
+                };
+                let proposed = matches!(change, Change::Propose { .. });
+                let (id, rev) = self.commit(Record {
+                    stamp: None,
+                    principal: s.session.principal,
+                    change,
                 })?;
-                Ok(Reply::Committed { id, rev })
+                Ok(if proposed {
+                    Reply::Proposed { proposal: rev }
+                } else {
+                    Reply::Committed { id, rev }
+                })
             }
             Request::Restore { id, base, rev } => {
                 let current = self.current(s, id)?;
@@ -1574,6 +1683,72 @@ impl Service {
     /// Whether `s` may see the object a proposal changes (C6: review needs read).
     fn reviewer(&self, s: Who, p: &Pending) -> bool {
         matches!(p.rec.change, Change::Revise { id, .. } if self.may(s, id, Operation::Read))
+    }
+
+    /// A person's review of a pending proposal (ADR-0028): only another approver (a
+    /// writer of the document from a broad channel) sees it, with the impact they may see
+    /// and the digest an approval must carry. A proposal to stop requiring approval has
+    /// `base` 0, no text and no impact.
+    fn review(&self, s: Who, proposal: u64) -> Result<Reply, Error> {
+        // Unknown and not allowed alike: a number says nothing about other documents.
+        let p = self
+            .store
+            .governance
+            .pending
+            .get(&proposal)
+            .ok_or(Error::Denied)?;
+        if s.object.is_some() || p.by == s.session.principal || !self.may(s, p.id, Operation::Write)
+        {
+            return Err(Error::Denied);
+        }
+        let impact = if p.base == 0 {
+            Vec::new()
+        } else {
+            mbos_model::graph::impact(&self.store, p.id, |id| self.may(s, id, Operation::Read))?
+        };
+        if impact.len() > MAX_ENTRIES {
+            return Err(Error::Exhausted);
+        }
+        // The dialog shows the beginning; the digest covers all of it.
+        let mut end = p.text.len().min(mbos_model::proto::CHUNK);
+        while !p.text.is_char_boundary(end) {
+            end -= 1;
+        }
+        Ok(Reply::Proposal {
+            proposal,
+            id: p.id,
+            base: p.base,
+            principal: p.by,
+            text: p.text[..end].into(),
+            reason: p.reason.clone(),
+            digest: self.candidate(proposal)?,
+            impact,
+        })
+    }
+
+    /// The digest of pending `proposal` at the current journal head: what an approval binds.
+    fn candidate(&self, proposal: u64) -> Result<[u8; 32], Error> {
+        let p = self
+            .store
+            .governance
+            .pending
+            .get(&proposal)
+            .ok_or(Error::NotFound)?;
+        let mut bytes = proposal.to_le_bytes().to_vec();
+        bytes.extend(
+            Record {
+                stamp: None,
+                principal: p.by,
+                change: Change::Propose {
+                    id: p.id,
+                    base: p.base,
+                    text: p.text.as_str().into(),
+                    reason: p.reason.clone(),
+                },
+            }
+            .encode(),
+        );
+        Ok(journal::digest(&self.head, &bytes))
     }
 
     fn proposal_reply(proposal: u64, p: &Pending) -> Result<Reply, Error> {

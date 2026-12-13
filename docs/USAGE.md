@@ -33,7 +33,19 @@ others see "owner NAME". The guide is readable by everyone and editable by the
 administrator. A wrong name or password both say "Wrong name or password"; after 5 wrong
 attempts in a row, each further attempt waits 30 s, doubling up to 15 minutes, also across
 restarts. With two or more accounts, Back Up and Restore Backup are off (they copy every
-person's documents) and only the administrator sees the space used. Not private: files in
+person's documents) and only the administrator sees the space used.
+
+**Approval** ([ADR-0028](adr/0028-arm64-mandatory-governance.md)). The owner of a document
+shared for editing can make it require approval: the check button in the header (Ctrl+P),
+then **Require approval**. From then on nobody, the owner included, changes it directly:
+saving it in the Editor keeps the text as a proposal ("Waiting for approval"), and renaming,
+moving, trashing, restoring, fields and types are refused. The same button lists the
+proposals waiting: pick one of yours to withdraw it, or another person's to see its text,
+reason and impact, then **Approve** or **Refuse**. Only another person who can edit the
+document approves; an approval is refused if anything changed after the review (review it
+again). Proposals survive logging out and restarting. **Stop requiring approval** is itself
+a proposal another person approves (unless no one else can edit it any more). Share is also
+Ctrl+U. Not private: files in
 Home (`/data/home`), and the disk image itself (not encrypted). Tests: `python3
 arm64/model-test.py "$STAGE"` phases `persons` and `persons-again` (guest), the desktop
 e2e logs in through the window.

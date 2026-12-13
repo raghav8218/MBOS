@@ -163,6 +163,23 @@ pub enum Failure {
     Service(model::Error),
     /// The service answered something that does not fit the request.
     Protocol,
+    /// Nothing was committed: the document requires approval (ADR-0028) and the change
+    /// waits as this proposal for another person.
+    Proposed(u64),
+}
+
+/// A pending proposal as its reviewer sees it ([`Client::review`]); `base` 0 proposes to
+/// stop requiring approval.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Review {
+    pub id: u64,
+    pub base: u64,
+    pub by: u32,
+    /// The beginning of the proposed text (the digest covers all of it).
+    pub text: String,
+    pub reason: String,
+    pub digest: [u8; 32],
+    pub impact: Vec<model::graph::Impact>,
 }
 
 /// A revision's whole text, read part by part ([`Client::read`]).
@@ -432,6 +449,7 @@ impl Client {
         let text = String::from(self.stage(text)?);
         match self.call(&Request::Write { id, base, text })? {
             Reply::Committed { rev, .. } => Ok(rev),
+            Reply::Proposed { proposal } => Err(Failure::Proposed(proposal)),
             _ => Err(Failure::Protocol),
         }
     }
@@ -629,6 +647,72 @@ impl Client {
     }
 
     /// `(principal, name, administrator)`; principal 0 when the journal has no persons.
+    /// The owner makes `id` require approval (`on`), or ends it. Ending it while another
+    /// person could approve is a proposal: `Err(Failure::Proposed(n))`.
+    pub fn govern(&mut self, id: u64, on: bool) -> core::result::Result<(), Failure> {
+        match self.call(&Request::Govern { id, on })? {
+            Reply::Committed { .. } => Ok(()),
+            Reply::Proposed { proposal } => Err(Failure::Proposed(proposal)),
+            _ => Err(Failure::Protocol),
+        }
+    }
+
+    /// Whether `id` requires approval, and its pending proposals.
+    pub fn proposals(
+        &mut self,
+        id: u64,
+    ) -> core::result::Result<(bool, Vec<model::proto::Pending>), Failure> {
+        match self.call(&Request::Proposals { id })? {
+            Reply::Proposals { governed, pending } => Ok((governed, pending)),
+            _ => Err(Failure::Protocol),
+        }
+    }
+
+    /// Another approver's view of `proposal`, with the digest [`Client::approve`] needs.
+    pub fn review(&mut self, proposal: u64) -> core::result::Result<Review, Failure> {
+        match self.call(&Request::ReviewProposal { proposal })? {
+            Reply::Proposal {
+                id,
+                base,
+                principal,
+                text,
+                reason,
+                digest,
+                impact,
+                ..
+            } => Ok(Review {
+                id,
+                base,
+                by: principal,
+                text,
+                reason,
+                digest,
+                impact,
+            }),
+            _ => Err(Failure::Protocol),
+        }
+    }
+
+    /// Approves `proposal` as reviewed (`digest`): stale after any other change (`Conflict`).
+    pub fn approve(
+        &mut self,
+        proposal: u64,
+        digest: [u8; 32],
+    ) -> core::result::Result<(), Failure> {
+        match self.call(&Request::ApproveProposal { proposal, digest })? {
+            Reply::Committed { .. } => Ok(()),
+            _ => Err(Failure::Protocol),
+        }
+    }
+
+    /// Refuses `proposal` (an approver), or withdraws it (its proposer).
+    pub fn refuse(&mut self, proposal: u64) -> core::result::Result<(), Failure> {
+        match self.call(&Request::RefuseProposal { proposal })? {
+            Reply::Done => Ok(()),
+            _ => Err(Failure::Protocol),
+        }
+    }
+
     pub fn who_am_i(&mut self) -> core::result::Result<(u32, String, bool), Failure> {
         match self.call(&Request::WhoAmI)? {
             Reply::Me {

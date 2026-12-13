@@ -78,6 +78,8 @@ fn describe(f: Failure) -> String {
         }
         Failure::Service(e) => format!("{e:?}"),
         Failure::Protocol => "Unexpected answer from the document store".into(),
+        // Thread writes nothing.
+        Failure::Proposed(_) => "Waiting for approval".into(),
     }
 }
 

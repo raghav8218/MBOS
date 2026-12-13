@@ -12,6 +12,7 @@ use alloc::vec::Vec;
 
 use crate::acl::{self, Account, Acl};
 use crate::codec::{Reader, Writer};
+use crate::governance::{self, Governance};
 use crate::{
     Error, MAX_NAME, MAX_TEXT, SYSTEM,
     schema::{self, Schema},
@@ -168,6 +169,27 @@ pub enum Change {
     LoginFailed {
         principal: u32,
     },
+    /// The owner makes `id` require approval (`on`), or ends it directly when fewer than
+    /// two enabled approvers remain (ADR-0028).
+    Govern {
+        id: u64,
+        on: bool,
+    },
+    /// A change of governed `id` waiting for approval: the text of the revision after `base`,
+    /// or (`base` 0, empty text) the end of governance.
+    Propose {
+        id: u64,
+        base: u64,
+        text: String,
+        reason: String,
+    },
+    /// Another approver applies a proposal (`approve`), or an approver refuses it or its
+    /// proposer withdraws it. `baseline`: the journal head the approver reviewed.
+    Decide {
+        proposal: u64,
+        approve: bool,
+        baseline: [u8; 32],
+    },
 }
 
 /// An object attribute other than its text.
@@ -227,6 +249,9 @@ const UNSHARE: u8 = 13;
 const LOGIN: u8 = 14;
 const LOGOUT: u8 = 15;
 const LOGIN_FAILED: u8 = 16;
+const GOVERN: u8 = 17;
+const PROPOSE: u8 = 18;
+const DECIDE: u8 = 19;
 
 impl Record {
     pub fn encode(&self) -> Vec<u8> {
@@ -335,6 +360,22 @@ impl Record {
             Change::Login { principal } => w.u8(LOGIN).u32(*principal),
             Change::Logout { principal } => w.u8(LOGOUT).u32(*principal),
             Change::LoginFailed { principal } => w.u8(LOGIN_FAILED).u32(*principal),
+            Change::Govern { id, on } => w.u8(GOVERN).u64(*id).u8(*on as u8),
+            Change::Propose {
+                id,
+                base,
+                text,
+                reason,
+            } => w.u8(PROPOSE).u64(*id).u64(*base).str(text).str(reason),
+            Change::Decide {
+                proposal,
+                approve,
+                baseline,
+            } => w
+                .u8(DECIDE)
+                .u64(*proposal)
+                .u8(*approve as u8)
+                .bytes(baseline),
         };
         w.0
     }
@@ -436,6 +477,21 @@ impl Record {
             },
             LOGIN_FAILED => Change::LoginFailed {
                 principal: r.u32()?,
+            },
+            GOVERN => Change::Govern {
+                id: r.u64()?,
+                on: flag(r.u8()?)?,
+            },
+            PROPOSE => Change::Propose {
+                id: r.u64()?,
+                base: r.u64()?,
+                text: r.str(MAX_TEXT)?,
+                reason: r.str(MAX_NAME)?,
+            },
+            DECIDE => Change::Decide {
+                proposal: r.u64()?,
+                approve: flag(r.u8()?)?,
+                baseline: array(r.bytes(32)?)?,
             },
             _ => return Err(Error::Malformed),
         };
@@ -570,6 +626,8 @@ fn array<const N: usize>(b: &[u8]) -> Result<[u8; N], Error> {
 pub struct Store {
     /// Persons, shares and login failures (ADR-0027).
     pub acl: Acl,
+    /// Documents that require approval and the pending proposals (ADR-0028).
+    pub governance: Governance,
     pub objects: BTreeMap<u64, Object>,
     projected_bytes: usize,
     /// A stamped record was applied: every later one must be stamped too.
@@ -647,6 +705,10 @@ impl Store {
     pub fn check_change(&self, rec: &Record) -> Result<(), Error> {
         if rec.principal == 0 {
             return Err(Error::Malformed);
+        }
+        // A governed document changes only through an approved proposal, whoever writes.
+        if direct_target(&rec.change).is_some_and(|id| self.governance.is_governed(id)) {
+            return Err(Error::Denied);
         }
         match &rec.change {
             Change::Create { id, name, text } => {
@@ -774,6 +836,9 @@ impl Store {
                     return Err(Error::Malformed);
                 }
             }
+            Change::Govern { .. } | Change::Propose { .. } | Change::Decide { .. } => {
+                self.check_governance(rec.principal, &rec.change)?
+            }
             change => self.check_acl(rec.principal, change)?,
         }
         let cost = self.cost(&rec.change)? + stamp_cost(rec);
@@ -833,6 +898,15 @@ impl Store {
                 if owner != by || *to == owner || !acl.accounts.contains_key(to) {
                     return Err(Error::Denied);
                 }
+                // A governed document keeps two approvers (ADR-0028).
+                let demoted = !matches!(change, Change::Share { edit: true, .. });
+                if demoted
+                    && self.governance.is_governed(*id)
+                    && acl.shares.get(&(*id, *to)) == Some(&true)
+                    && self.approvers(*id) <= 2
+                {
+                    return Err(Error::Denied);
+                }
                 !matches!(change, Change::Unshare { .. }) || acl.shares.contains_key(&(*id, *to))
             }
             Change::Login { principal } => session(*principal) && acl.accounts[principal].enabled,
@@ -844,6 +918,102 @@ impl Store {
             _ => unreachable!("object changes are checked by check_change"),
         };
         if ok { Ok(()) } else { Err(Error::Malformed) }
+    }
+
+    /// The checks of the governance records (ADR-0028); `by` is the record's principal.
+    fn check_governance(&self, by: u32, change: &Change) -> Result<(), Error> {
+        let g = &self.governance;
+        let writer = |id: u64| {
+            self.acl.accounts.get(&by).is_some_and(|a| a.enabled) && self.can(by, id, true)
+        };
+        match change {
+            Change::Govern { id, on } => {
+                let owner = self.owner(*id).ok_or(Error::NotFound)?;
+                if !self.acl.enforced() {
+                    return Err(Error::Denied);
+                }
+                if g.is_governed(*id) == *on {
+                    return Err(Error::Malformed);
+                }
+                // On: the owner, when someone else can approve. Off directly: only when no
+                // one else can, by a remaining approver (the owner may be disabled).
+                let approvers = self.approvers(*id);
+                let allowed = if *on {
+                    by == owner && approvers >= 2
+                } else {
+                    approvers < 2 && writer(*id)
+                };
+                if !allowed {
+                    return Err(Error::Denied);
+                }
+            }
+            Change::Propose {
+                id,
+                base,
+                text,
+                reason,
+            } => {
+                let o = self.get(*id).ok_or(Error::NotFound)?;
+                if !g.is_governed(*id)
+                    || (*base == 0 && !text.is_empty())
+                    || text.len() > MAX_TEXT
+                    || !(reason.is_empty() || valid_name(reason))
+                {
+                    return Err(Error::Malformed);
+                }
+                if !writer(*id) {
+                    return Err(Error::Denied);
+                }
+                if *base != 0 && *base != o.revision() {
+                    return Err(Error::Conflict);
+                }
+                let mine = g.pending.values().filter(|p| p.by == by).count();
+                if mine >= governance::MAX_PER_PERSON || g.pending.len() >= governance::MAX_PENDING
+                {
+                    return Err(Error::Exhausted);
+                }
+            }
+            Change::Decide {
+                proposal, approve, ..
+            } => {
+                let p = g.pending.get(proposal).ok_or(Error::NotFound)?;
+                let approver = by != p.by && writer(p.id);
+                if *approve {
+                    // The proposer must still be allowed to make the change.
+                    let proposer = self.acl.accounts.get(&p.by).is_some_and(|a| a.enabled)
+                        && self.can(p.by, p.id, true);
+                    if !approver || !proposer {
+                        return Err(Error::Denied);
+                    }
+                    if p.base != 0 && p.base != self.get(p.id).ok_or(Error::NotFound)?.revision() {
+                        return Err(Error::Conflict);
+                    }
+                } else if !approver && by != p.by {
+                    return Err(Error::Denied);
+                }
+            }
+            _ => unreachable!("only governance records"),
+        }
+        Ok(())
+    }
+
+    /// The enabled persons who may approve a change of `id`: its owner and edit shares.
+    pub fn approvers(&self, id: u64) -> usize {
+        let enabled = |p: &u32| self.acl.accounts.get(p).is_some_and(|a| a.enabled);
+        let owner = self.owner(id).filter(enabled).into_iter();
+        let edits = self
+            .acl
+            .shares
+            .iter()
+            .filter(|((i, p), edit)| *i == id && **edit && enabled(p))
+            .map(|((_, p), _)| *p);
+        owner.chain(edits).count()
+    }
+
+    /// The projection budget spent so far (tests).
+    #[cfg(test)]
+    pub(crate) fn projected(&self) -> usize {
+        self.projected_bytes
     }
 
     /// The principal of the object's first revision: its owner, which never changes.
@@ -927,6 +1097,28 @@ impl Store {
             | Change::Login { .. }
             | Change::Logout { .. }
             | Change::LoginFailed { .. } => 0,
+            Change::Govern { .. } => 64,
+            Change::Propose { text, .. } => 512 + MAX_NAME + text.len(),
+            // The proposal's text was charged when proposed; an applied one copies the
+            // current fields and type into the new revision, as a revision does.
+            Change::Decide {
+                proposal,
+                approve: true,
+                ..
+            } => {
+                let latest = self
+                    .governance
+                    .pending
+                    .get(proposal)
+                    .filter(|p| p.base != 0)
+                    .and_then(|p| self.get(p.id))
+                    .map(|o| o.latest());
+                let none = Properties::new();
+                let (properties, schema) =
+                    latest.map_or((&none, None), |r| (&r.properties, r.schema.as_ref()));
+                revision_cost(0, properties, schema) + MAX_NAME + 64
+            }
+            Change::Decide { .. } => 64,
         };
         Ok(cost)
     }
@@ -1213,7 +1405,93 @@ impl Store {
                 self.acl.failures = self.acl.failures.saturating_add(1);
                 (0, 0)
             }
+            Change::Govern { id, on } => {
+                if on {
+                    self.governance.governed.insert(id);
+                } else {
+                    self.governance.governed.remove(&id);
+                    self.governance.drop_on(id, |_| false);
+                }
+                (id, 0)
+            }
+            Change::Propose {
+                id,
+                base,
+                text,
+                reason,
+            } => {
+                let g = &mut self.governance;
+                g.last += 1;
+                let p = governance::Proposal {
+                    id,
+                    by: principal,
+                    base,
+                    text: Rc::new(text),
+                    reason,
+                };
+                g.pending.insert(g.last, p);
+                (id, g.last)
+            }
+            Change::Decide {
+                proposal,
+                approve,
+                baseline,
+            } => {
+                let p = self
+                    .governance
+                    .pending
+                    .remove(&proposal)
+                    .ok_or(Error::NotFound)?;
+                if !approve {
+                    return Ok((p.id, 0));
+                }
+                if p.base == 0 {
+                    self.governance.governed.remove(&p.id);
+                    self.governance.drop_on(p.id, |_| false);
+                    return Ok((p.id, 0));
+                }
+                let o = self.objects.get_mut(&p.id).ok_or(Error::NotFound)?;
+                let old = o.latest();
+                let revision = Revision {
+                    principal: p.by,
+                    stamp: stamp.clone(),
+                    approval: Some(Approval {
+                        approver: principal,
+                        reason: p.reason,
+                        baseline,
+                    }),
+                    restored_from: 0,
+                    text: if old.text.as_str() == p.text.as_str() {
+                        Rc::clone(&old.text)
+                    } else {
+                        p.text
+                    },
+                    properties: old.properties.clone(),
+                    schema: old.schema.clone(),
+                    binding: old.binding,
+                    data: None,
+                };
+                o.revisions.push(revision);
+                let rev = o.revision();
+                // Proposals on the replaced revision can no longer apply.
+                self.governance.drop_on(p.id, |q| q.base == 0);
+                (p.id, rev)
+            }
         })
+    }
+}
+
+/// The object a change modifies directly (not through governance), if any.
+fn direct_target(change: &Change) -> Option<u64> {
+    match change {
+        Change::Revise { id, .. }
+        | Change::Set { id, .. }
+        | Change::Properties { id, .. }
+        | Change::DefineSchema { id, .. }
+        | Change::BindSchema { id, .. }
+        | Change::ApprovedText { id, .. }
+        | Change::Bytes { id, .. } => Some(*id),
+        _ => None,
     }
 }
 

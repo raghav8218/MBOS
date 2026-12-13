@@ -130,10 +130,16 @@ fn replay_until(bytes: &[u8], baseline: Option<&Digest>) -> Result<Replay, Corru
             return Err(corrupt(Error::Malformed));
         }
         let rec = Record::decode(body).map_err(corrupt)?;
-        if let crate::store::Change::ApprovedText { baseline, .. } = &rec.change {
-            if *baseline != r.head {
-                return Err(corrupt(Error::Conflict));
-            }
+        // An approval names the head it was reviewed at (ADR-0020, ADR-0028).
+        if let crate::store::Change::ApprovedText { baseline, .. }
+        | crate::store::Change::Decide {
+            approve: true,
+            baseline,
+            ..
+        } = &rec.change
+            && *baseline != r.head
+        {
+            return Err(corrupt(Error::Conflict));
         }
         r.store.apply(rec).map_err(corrupt)?;
         r.head = rest[8..HEADER].try_into().unwrap();
@@ -298,5 +304,75 @@ mod tests {
         k.extend(f);
         k.extend(frame(&head, &bad).0);
         assert_eq!(replay(&k).unwrap_err().error, Error::Conflict);
+    }
+
+    #[test]
+    fn an_approval_must_name_the_head_it_was_reviewed_at() {
+        let account = |principal, admin| Change::Account {
+            principal,
+            name: if admin { "Anna" } else { "Bruno" }.into(),
+            admin,
+            salt: [1; 16],
+            iterations: 1,
+            hash: [2; 32],
+        };
+        let (anna, bruno) = (crate::acl::FIRST_PRINCIPAL, crate::acl::FIRST_PRINCIPAL + 1);
+        let records = [
+            (crate::SYSTEM, account(anna, true)),
+            (anna, account(bruno, false)),
+            (
+                anna,
+                Change::Create {
+                    id: 1,
+                    name: "Contratto".into(),
+                    text: "v1".into(),
+                },
+            ),
+            (
+                anna,
+                Change::Share {
+                    id: 1,
+                    to: bruno,
+                    edit: true,
+                },
+            ),
+            (anna, Change::Govern { id: 1, on: true }),
+            (
+                bruno,
+                Change::Propose {
+                    id: 1,
+                    base: 1,
+                    text: "v2".into(),
+                    reason: "".into(),
+                },
+            ),
+        ];
+        let (mut j, mut head) = (Vec::new(), [0; 32]);
+        for (principal, change) in records {
+            let (f, d) = frame(
+                &head,
+                &Record {
+                    stamp: None,
+                    principal,
+                    change,
+                },
+            );
+            (head, _) = (d, j.extend(f));
+        }
+        let decide = |baseline| Record {
+            stamp: None,
+            principal: anna,
+            change: Change::Decide {
+                proposal: 1,
+                approve: true,
+                baseline,
+            },
+        };
+        let mut stale = j.clone();
+        stale.extend(frame(&head, &decide([9; 32])).0);
+        assert_eq!(replay(&stale).unwrap_err().error, Error::Conflict);
+        j.extend(frame(&head, &decide(head)).0);
+        let r = replay(&j).unwrap();
+        assert_eq!(r.store.get(1).unwrap().latest().text.as_str(), "v2");
     }
 }

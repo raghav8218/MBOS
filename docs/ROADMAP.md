@@ -35,7 +35,7 @@ governance (P0, ADR-0028, below), baselines / configuration management.
 | v0.3.x | Security foundation and semantic hardening | Threat model, authenticated local principals, scoped read/write/proposal capabilities, protected storage and projections | Retired (Done at `linux-final`, ADR-0026) | [Threat model](THREAT_MODEL.md) (required before v0.4), authenticated principals and journal actor (ADR-0013, ADR-0018), scoped grants, protected broker store and projections (`runtime_acceptance.py`). Latest evidence above. (Isolated parsers moved to v0.4 criterion 2; live AI fixture and review metrics moved to v0.5.) |
 | **v0.4** | Model-native runtime on Linux | See [v0.4 exit criteria](#v04-exit-criteria) | Retired (Done at `linux-final`, ADR-0026) | All 7 exit criteria done |
 | v0.4.x | Secure collaboration and LAN | Authenticated TLS, sessions, per-object read permissions, multi-authority approvals, audit and abuse tests; no LAN before gate | Retired (Done at `linux-final`, ADR-0026) | All five [v0.4.x exit criteria](#v04x-exit-criteria) with evidence; design [ADR-0019](adr/0019-web-users-and-sessions.md) |
-| ARM64 track | `no_std` model, `modeld`, Documents desktop on pinned vibeOS | See ARM64 entries below; no parity or production claim | Open | Both P0s have evidence: durable per-object ACL and persons (ADR-0027, `0f27c4a`), mandatory governance (ADR-0028, `2777bf1`); master `f66dddf` re-measured by the M0 audit (last entry). Baselines (OS15, R-009) and whole-object governance (OS16) have evidence (ADR-0029, `07d2447`; ADR-0030, `2f4fe2f`); H3 and DelegateRead have had their independent review (last entry). Approval on a trusted channel and session hardening (ADR-0031, `9fcd552`); export and import (OS12, R-012; ADR-0032, `ce875a5`); agents that propose (OS13; ADR-0033, `e7eb057`); nine single oracles of the Challenge Suite, no whole scenario (last entry). Open: the residuals named in each entry |
+| ARM64 track | `no_std` model, `modeld`, Documents desktop on pinned vibeOS | See ARM64 entries below; no parity or production claim | Open | Both P0s have evidence: durable per-object ACL and persons (ADR-0027, `0f27c4a`), mandatory governance (ADR-0028, `2777bf1`); master `f66dddf` re-measured by the M0 audit (last entry). Baselines (OS15, R-009) and whole-object governance (OS16) have evidence (ADR-0029, `07d2447`; ADR-0030, `2f4fe2f`); H3 and DelegateRead have had their independent review (last entry). Approval on a trusted channel and session hardening (ADR-0031, `9fcd552`); export and import (OS12, R-012; ADR-0032, `ce875a5`); agents that propose (OS13; ADR-0033, `e7eb057`); nine single oracles of the Challenge Suite, no whole scenario (`6805363`); first research release prepared, not signed or tagged (last entry). Open: the residuals named in each entry |
 | Native track | x86-64 `no_std` kernel experiment | See [Native kernel experiment](#native-kernel-experiment-retired-at-linux-final-adr-0026) | Retired (Open at `linux-final`, ADR-0026) | Evidence in that section; paused behind the ARM64 track, no isolation/parity claim |
 | v0.5 | Governed agent execution | Capability-scoped execution, durable workflows, stale approval denial, idempotent external effects; live AI client acceptance (Codex, Claude, Ollama) with a live AI fixture, mixed-format import quality evaluation and review metrics | Open | On ARM64 (ADR-0033, last entries), with a scripted agent and a simulated receiver: capability-scoped channel, durable proposals and effects, stale approval denial, idempotent effects. Missing: execution of agents in a sandbox, live AI client acceptance and fixture, mixed-format import quality, review metrics |
 | v0.6 | Independent kernel research | Rust no_std x86-64, memory isolation, IPC, scheduling, device/storage/network mediation, secure boot/update; semantic and security parity | Retired (ADR-0026) | |
@@ -245,19 +245,19 @@ ASOT Challenge Suite, oracles that run (`cargo test --locked -p mbos-model --tes
 
 | Oracle | Result | Detail, or what is missing |
 |---|---|---|
-| ASC-01.single-source | pass | `budget.txt` (sha256 `1385bf99513ae934…`): one record; 80 live documents say 60000, 20 pinned 50000, also after replay; 3 invalid updates refused |
+| ASC-01.single-source | pass | `budget.txt` (sha256 `1385bf99513ae934…`): one record; 80 live links lead to 60000, 20 pinned to 50000, also after replay (the documents hold links, not figures); 3 invalid updates refused |
 | ASC-01.interfaces, .units | fail | one interface only; no units or dates as value types |
 | ASC-02.exact-graph | pass | `graph.txt` (sha256 `d42de4678efd3268…`): 24 answers equal the hand-written truth over 8 objects |
-| ASC-02.large-graph | pass, in part refused | generated, 10,000 objects and 50,000 links: links exact for 104 sampled objects; impact exact for 17 and refused as too large for 87, never partial |
+| ASC-02.large-graph | pass, in part refused | generated, 10,000 objects and 50,000 links: outgoing links exact for 104 sampled objects; impact exact for 17 and refused as too large for 87, never partial |
 | ASC-02.relation-types | fail | relations are field names, not declared types with allowed ends |
-| ASC-03.no-mutation, .stale-preview | pass | `graph.txt`: two previews on one snapshot, model and head unchanged; a preview authorizes nothing else, nor its own change after any other |
+| ASC-03.no-mutation, .stale-preview | pass | `graph.txt`: two previews on one snapshot, model and head unchanged; a preview authorizes nothing else, nor its own change after any other. This is a helper of the engine: the service binds with its own tokens, tested in `model-test.py` (`proposals`, `agents`) |
 | ASC-03.rules | fail | no field-level rules, thresholds or outcomes |
 | ASC-04.coverage | fail | no evidence lifecycle, coverage or release gate |
 | ASC-05.revalidation | fail | no evidence lifecycle or field-level invalidation; effects are simulated |
 | ASC-06.baseline-traversal | pass | `graph.txt`: 3 baselines, 24 frozen revisions equal the model rebuilt at their journal head |
-| ASC-06.tampering | pass | each of 26 records edited or removed is refused; a cut tail or a rewritten journal is found only against a head kept elsewhere, which the test supplies |
+| ASC-06.tampering | pass | each of 26 records edited or removed is refused; the 27th and last, damaged, is dropped as an interrupted write; a cut tail or a rewritten journal is found only against a head kept elsewhere, which the test supplies |
 | ASC-06.checkpoint, .render | fail | the system keeps no head outside the machine; no baseline rendered as files |
-| ASC-07.authority | pass | `graph.txt`: 100 attempts without the right refused, nothing recorded; of two edits on one revision one wins |
+| ASC-07.authority | pass | `graph.txt`: 4 records sharing or governing another's document refused, and the access rule denies reading and writing all 8; that the service applies the rule is shown by `mbos-test persons`, not here; of two edits on one revision one wins. (First recorded as "100 attempts": 75 of them only asked the rule and the rest were one record repeated; corrected after review) |
 | ASC-07.batch, .transfer | fail | no atomic change of several objects by an application, no operation identifiers; ownership cannot be transferred |
 | ASC-08.system-model | fail | services, configuration and observed state are not objects |
 | ASC-09.portability | pass | `graph.txt`: 30 answers on another installation equal those here; importing again does nothing; editing goes on |
@@ -273,6 +273,51 @@ Comparison with ordinary files (`python3 arm64/challenge/compare.py "$STAGE"`, m
 | Search and replace | 100 | 1 | 0 | 25 | 0 |
 | Replace over a list kept by hand | 180 | 1 | 0 | 0 | 80 |
 | One source file and a build script | 102 | 2 | 0 | 0 | 80 |
-| MBOS | 100 | 1 | 0 | 0 | 80 |
+| MBOS | 104 | 1 | 0 | 0 | 80 |
 
 MBOS is clearly better than copies. On this one change it is not measurably better than one source file with a build, which already follows the same idea; the difference this comparison does not measure is persons, approval, pins to a revision and history in the same place.
+
+First research release, prepared up to the signature: version `v0.5.0-research.1` proposed (a pre-release of 0.5, whose milestone is open), [release notes](RELEASE_NOTES.md), [procedure](RELEASING.md), changelog. Nothing is signed, tagged or published: those steps are the owner's. Built on 2026-12-23 (UTC) from a clean `git clone --recurse-submodules` of commit `c1e2461` with `bash arm64/release/build.sh v0.5.0-research.1`: two builds in two directories gave the same bytes, on one machine (x86-64 Linux); another machine or system was not tried. Later commits that change only documents leave these two files as they are:
+
+| File | SHA-256 |
+|---|---|
+| `mbos-v0.5.0-research.1-arm64-kernel.bin` | `76c36216126386e4a027e1a63a5363c093d25b317c36316a19ae9ba1d42c7aa4` |
+| `mbos-v0.5.0-research.1-arm64-system.img` | `a137be5c33b29cbb9ec5d5860c651bd1ea46f1aa95d5805994e89eaf345489aa` |
+
+The list of contents (SPDX 2.3) names 82 packages: no crate from outside the two repositories and Rust's core libraries; it was not run through an SPDX validator. The build found one thing to correct: the upstream tool copies the CA bundle of the build machine into the image, here the roots of the network proxy of the development host included; release images carry none.
+
+Walkthrough (first six steps on that build; the demo on `c2da5e0`, from which it differs in the comparison of contents in bundles and in the release scripts), under QEMU 8.2.2 without hardware acceleration, driven through QEMU's input and screen interface; the screenshots were inspected:
+
+| Step | Result |
+|---|---|
+| `sha256sum -c SHA256SUMS` | 6 of 6 OK |
+| `bash boot.sh` in a new directory | data disk made, desktop shown, 9 guide documents added, no panic on the console |
+| Documents | "Create the first account"; then the 9 guide documents |
+| New document, one line, Ctrl+S | "Saved as revision 2" |
+| QEMU ended without a shutdown, `boot.sh` again, log in | 24 records, 10 objects; the document with both revisions |
+| Data disk written by `master` before this work | opens: 51 records, 16 objects, and asks for the name and password of its accounts (not logged in to) |
+| `bash arm64/run.sh --thread-demo` in the clone, first account | 7 documents, Decisioni cucina selected |
+| Ctrl+G | three sources, Budget cucina and Ordine lavori live, Verbale riunione pinned at revision 2 |
+
+Five journals written by `master` before this work (up to 268 records) also open in the engine. The README and the manual did not mention the first account; corrected.
+
+Issue #1 (portable workspace, ADR-0001): met by the ARM64 layout. The core is a library crate of its own, `no_std` and tested on the host (`arm64/mbos/model`); client, programs and host tools are separate crates around it (`client`, `user/*`, `xtask`); tests and the formatting gate run in CI. The command line program it asked for went with the Linux profile (ADR-0026) and is not coming back.
+
+Final gate of the [work order](opus-prompt-evolution.md), M0 to M8. The commit merged for each milestone had its own complete ARM64 run, both jobs green, and so had each merge on `master`:
+
+| Milestone | Commit | ARM64 run |
+|---|---|---|
+| M0 audit | `366a098` | [51362065838](https://github.com/timetravel0/MBOS/actions/runs/51362065838) |
+| M1 baselines | `75cb4f4` | [51375395842](https://github.com/timetravel0/MBOS/actions/runs/51375395842) |
+| M2 whole-object governance | `1039513` | [51422565088](https://github.com/timetravel0/MBOS/actions/runs/51422565088) |
+| M3 residuals | `f39546a` | [51429234300](https://github.com/timetravel0/MBOS/actions/runs/51429234300) |
+| M4 export and import | `ce875a5` | [51440535668](https://github.com/timetravel0/MBOS/actions/runs/51440535668) |
+| M5 agents, and first review of ADR-0031 to 0033 | `e7eb057` | [51448636373](https://github.com/timetravel0/MBOS/actions/runs/51448636373) |
+| M6 Challenge Suite | `ea73512` | [51450654032](https://github.com/timetravel0/MBOS/actions/runs/51450654032) |
+| M7 release, and second review | `c1e2461` | [51456304980](https://github.com/timetravel0/MBOS/actions/runs/51456304980) |
+
+At `c1e2461`: 147 model host tests (90 at the start), 5 random (3), 9 of the Challenge Suite (0), MBOS MODEL ACCEPTANCE PASS with 151 checks (86), desktop e2e 709 checks with 292 of MBOS (644, 227), kitchen thread 23 (23). The commit of this entry changes this file only and has a complete run of its own before it is merged.
+
+Independent review of trust boundaries: ADR-0025, 0029, 0030 and H3 at `5e3ac54`; ADR-0031, 0032 and 0033 at `6805363`; the fixes, the release scripts and the oracles at `a76b89e` (no Critical, 2 Important, 11 Minor: stale release files of an earlier build, removed; ASC-07 reported too generously, corrected above; the Minor ones fixed or stated). The last fixes, in `c1e2461`, were not reviewed again. All reviews were made by separate agents of the same kind as the author, by reading and with tests on the host: not by a person, and not by attacking a running guest.
+
+Open, for the owner to decide: encryption at rest and trust in the compositor ([design note](superpowers/specs/2026-12-23-encryption-and-session-binding-design.md)). Open, known and not closed: `/data/home` shared by every person; programs, agents included, without a sandbox; a window over Approvals can mislead; an administrator can approve with a second account; programs started from the console or sshd survive log out; failed logins delay everyone; no journal quota per person and no compaction; bundles not signed; requests refused to an agent not audited; memory of a bundle while planned; one build machine tried for reproducibility; the commands for signing not exercised, for want of a key; no real hardware, no hardware-accelerated QEMU and no macOS tried in this work.

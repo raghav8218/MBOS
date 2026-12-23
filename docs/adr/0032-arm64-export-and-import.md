@@ -41,7 +41,7 @@ journal and serve one person's disk; this moves a part of the model between inst
    settings do not travel, since persons are local.
 9. **Claims stay claims.** The importer is the author of the imported revisions on record
    here. What the bundle says of their making is kept beside it and shown as the bundle's
-   word. A revision said to restore another one must hold the same content.
+   word, to everyone who may read them, with the author and approver it names. A revision said to restore another one must hold the same content.
 10. Export and import need a broad write channel: viewers and one-document channels are
     refused. **Transfer** (`/bin/transfer`) is the application.
 

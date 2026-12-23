@@ -17,8 +17,9 @@ python3 arm64/challenge/compare.py "$STAGE"     # from the repository: files aga
 
 The first prints a line for each oracle: PASS with the fixture and its SHA-256, or FAIL with
 the capability that is missing. The fixtures and their ground truth, written by hand, are
-in `arm64/mbos/model/challenge/`. They run on the engine that modeld links, on the host; the same
-paths on the running system are covered by `arm64/model-test.py`. A scenario passes only
+in `arm64/mbos/model/challenge/`. They run on the engine that modeld links, on the host. That
+modeld asks the engine and refuses is covered by `arm64/model-test.py`; it binds previews and
+approvals with tokens of its own, not with the helper that ASC-03 exercises. A scenario passes only
 when all its oracles do: none does yet. The second carries out one change of one figure in
 five ways on real files and in the model, and counts steps, stale copies and figures lost
 by mistake; its method and its limits are at the head of the file.

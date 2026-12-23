@@ -17,7 +17,7 @@ use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::cell::Cell;
+use core::cell::RefCell;
 
 use vibe_crypto::hash::{Hash, Sha256};
 
@@ -456,28 +456,31 @@ fn revision(r: &mut Reader, before: Option<&Revision>) -> Result<Revision, Error
     Ok(rev)
 }
 
-/// Compares contents. Revisions share the ones that repeat, so the last answer is kept: a
-/// small bundle can name one large text many times.
+/// Compares contents. A small bundle can name a few large texts very many times, so each is
+/// read once, for its digest, and only where its length does not already tell.
 #[derive(Default)]
-struct Same(Cell<Option<([usize; 4], bool)>>);
+struct Same(RefCell<BTreeMap<usize, [u8; 32]>>);
 
 impl Same {
+    /// `at` is the address of `bytes`, which outlives this value.
+    fn digest(&self, at: usize, bytes: &[u8]) -> [u8; 32] {
+        *self.0.borrow_mut().entry(at).or_insert_with(|| seal(bytes))
+    }
+
+    fn bytes(&self, a: (usize, &[u8]), b: (usize, &[u8])) -> bool {
+        a.0 == b.0 || a.1.len() == b.1.len() && self.digest(a.0, a.1) == self.digest(b.0, b.1)
+    }
+
     fn content(&self, a: &Revision, b: &Revision) -> bool {
-        let data = |r: &Revision| r.data.as_ref().map_or(0, |d| Rc::as_ptr(d) as usize);
-        let at = [
-            Rc::as_ptr(&a.text) as usize,
-            Rc::as_ptr(&b.text) as usize,
-            data(a),
-            data(b),
-        ];
-        match self.0.get() {
-            Some((was, same)) if was == at => same,
-            _ => {
-                let same = a.text == b.text && a.data == b.data;
-                self.0.set(Some((at, same)));
-                same
+        let text = |r: &Revision| Rc::as_ptr(&r.text) as usize;
+        let data = match (&a.data, &b.data) {
+            (None, None) => true,
+            (Some(x), Some(y)) => {
+                self.bytes((Rc::as_ptr(x) as usize, x), (Rc::as_ptr(y) as usize, y))
             }
-        }
+            _ => false,
+        };
+        data && self.bytes((text(a), a.text.as_bytes()), (text(b), b.text.as_bytes()))
     }
 }
 
@@ -1738,6 +1741,33 @@ mod tests {
         let b = by_hand(1, |w| object(w, (7, 1), "L", &texts, 1, &Properties::new()));
         j.import(ANNA, &b).unwrap();
         assert_eq!(j.verdicts(ANNA, &b)[0].1, Verdict::Same);
+    }
+
+    #[test]
+    fn large_texts_restored_in_turn_are_read_once() {
+        // Three equal texts sent apart, then very many revisions restoring the first two.
+        let large = "t".repeat(MAX_TEXT);
+        let b = by_hand(1, |w| {
+            w.0.extend([7; 16]);
+            w.u64(1).u8(0).str("").u32(1).str("L").u32(20_003);
+            for i in 0..20_003u64 {
+                w.str("").u64(0).str("").str("").str("");
+                w.u64(if i < 3 { 0 } else { 1 + i % 2 });
+                match i < 3 {
+                    true => w.u8(1).str(&large),
+                    false => w.u8(0),
+                };
+                semantic::encode(&Properties::new(), w);
+                w.u64(0).u64(0).u8(0);
+            }
+        });
+        let d = decode(&b).unwrap();
+        let o = d.model.get(1).unwrap();
+        let same = Same::default();
+        for r in &o.revisions {
+            assert!(same.content(&o.revisions[0], r));
+        }
+        assert_eq!(same.0.borrow().len(), 3, "one digest for each text");
     }
 
     #[test]

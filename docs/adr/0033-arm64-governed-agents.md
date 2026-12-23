@@ -60,6 +60,8 @@ Status: accepted (arm64-native). OS13, core of v0.5. Builds on ADR-0030 and ADR-
   replacing the one a person had just given; an ended agent still staging content; agents of
   two persons filling every place for proposals; effects nobody could finish once their
   approver lost access.
+- Outcomes of effects recorded by development builds before `e7eb057` have another encoding, and
+  such a journal does not open; none was ever on `master`.
 - Of v0.5 this has the capability-scoped channel, durable proposals and effects, refusal of
   stale approvals and idempotent simulated effects. It does not have a live AI client, a
   live fixture, evaluation of mixed-format import or measures of review quality.

@@ -36,7 +36,7 @@ fn target(change: &Change) -> u64 {
         | Change::Govern { id, .. }
         | Change::Propose { id, .. }
         | Change::ProposeObject { id, .. } => *id,
-        // Person records name no object; they are never previewed.
+        // These name no single object; they are never previewed.
         Change::Account { .. }
         | Change::Password { .. }
         | Change::Disable { .. }
@@ -45,7 +45,10 @@ fn target(change: &Change) -> u64 {
         | Change::LoginFailed { .. }
         | Change::Decide { .. }
         | Change::Baseline { .. }
-        | Change::RestoreBaseline { .. } => 0,
+        | Change::RestoreBaseline { .. }
+        | Change::Instance { .. }
+        | Change::ImportPart { .. }
+        | Change::Import { .. } => 0,
     }
 }
 

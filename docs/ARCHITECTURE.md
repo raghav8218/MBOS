@@ -31,8 +31,9 @@ flowchart TD
 - **Applications.** Documents (browse, organize, details, history, impact), the Editor (one
   object, scoped channel), Thread (read-only graph of sources and consumers), Approvals (proposals
   waiting for this person, [ADR-0030](adr/0030-arm64-whole-object-proposals.md), decided only on its own channel,
-  [ADR-0031](adr/0031-arm64-session-and-approval-hardening.md)) and Baselines (named exact
-  configurations: contents, comparison, restore; [ADR-0029](adr/0029-arm64-baselines.md)).
+  [ADR-0031](adr/0031-arm64-session-and-approval-hardening.md)), Baselines (named exact
+  configurations: contents, comparison, restore; [ADR-0029](adr/0029-arm64-baselines.md)) and Transfer
+  (export and import between installations; [ADR-0032](adr/0032-arm64-export-and-import.md)).
 
 [ADR-0012](adr/0012-secure-model-native-os.md) sets the mandate: model objects define desired
 state and policy; a reference monitor mediates real access.

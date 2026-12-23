@@ -43,6 +43,8 @@ use crate::screenshot::{Session, SessionOpts};
 
 #[path = "e2e_mbos_baselines.rs"]
 mod baselines;
+#[path = "e2e_mbos_transfer.rs"]
+mod transfer;
 
 const T: Duration = Duration::from_secs(30);
 const NAME: &str = "Meeting notes";
@@ -52,7 +54,8 @@ const A_LATE: &str = " (draft from A)";
 /// Files of the built-in guide (`assets/share/mbos/guide`, checked at the start).
 const GUIDE: u64 = 9;
 /// Records of the guide: create and collection per file, one links record (file 09).
-const GUIDE_RECORDS: u64 = 2 * GUIDE + 1;
+/// With the installation's identity, recorded after the guide (ADR-0032).
+const GUIDE_RECORDS: u64 = 2 * GUIDE + 2;
 /// The document the test creates: the first after the guide.
 const ID: u64 = GUIDE + 1;
 const RENAMED: &str = "Team meeting notes";
@@ -547,7 +550,8 @@ fn governed(s: &mut Session, r: &mut Report, out: &Path) -> Result<(), String> {
     wait(s, r, "objects: search \"costo:12000\": 1 matches");
     wait(s, r, "objects: 1 documents: Contratto firmato (rev 2)");
     evidence(s, r, "mbos-36-applied", out)?;
-    baselines::baselines(s, r, out)
+    baselines::baselines(s, r, out)?;
+    transfer::transfer(s, r, out)
 }
 
 fn boot(rest: &[String], quiet: bool, img: &Path) -> Result<Session, String> {
@@ -1949,6 +1953,7 @@ pub fn run(rest: &[String], quiet: bool, out: &Path) -> Result<(Report, usize), 
     let mut fs = vibe_fs::host::open_image(&img, true)?;
     let rp = replay_journal(&mut fs)?;
     baselines::check_journal(&rp, &mut r);
+    transfer::check_journal(&rp, &mut r);
     // It wrote while its person was logged in, and stopped with the session (ADR-0031):
     // Bruno's first revision is well after it.
     let last = fs
@@ -1981,7 +1986,7 @@ pub fn run_thread_demo(
             "thread-demo",
             "modeld: first start: added 7 guide documents, 6 with links",
         ),
-        ("thread-demo-reboot", "modeld: ready, 22 records"),
+        ("thread-demo-reboot", "modeld: ready, 23 records"),
     ] {
         let mut s = boot(rest, quiet, &img)?;
         let res = sign_in(&mut s, phase == "thread-demo")

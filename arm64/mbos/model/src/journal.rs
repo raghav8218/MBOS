@@ -99,6 +99,8 @@ fn replay_until(bytes: &[u8], baseline: Option<&Digest>) -> Result<Replay, Corru
         torn: 0,
     };
     let mut off = 0usize;
+    // Where the records of an import that may never have happened begin.
+    let mut whole = (0, [0; 32], 0);
     if baseline == Some(&r.head) {
         return Ok(r);
     }
@@ -156,9 +158,18 @@ fn replay_until(bytes: &[u8], baseline: Option<&Digest>) -> Result<Replay, Corru
         off += end;
         r.valid = off as u64;
         r.records += 1;
+        if r.store.staged.is_none() {
+            whole = (r.valid, r.head, r.records);
+        }
         if baseline == Some(&r.head) {
             return Ok(r);
         }
+    }
+    if r.store.staged.take().is_some() {
+        // The pieces of a bundle without the record that imports it: an interrupted
+        // import, dropped like an interrupted append.
+        r.torn += r.valid - whole.0;
+        (r.valid, r.head, r.records) = whole;
     }
     if baseline.is_some() {
         return Err(Corrupt {

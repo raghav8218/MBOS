@@ -65,6 +65,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use mbos_client::model::proto::{Entry, Reply, Request as Req, RevInfo};
+use mbos_client::model::review;
 use mbos_client::model::schema::{Kind, Rule, Schema};
 use mbos_client::model::semantic::{Reference, Value};
 use mbos_client::model::store::{Field, valid_name};
@@ -2011,6 +2012,31 @@ impl Explorer {
                     t.reason
                 );
             }
+        }
+        // Imported: what the bundle says, marked as its word (ADR-0032).
+        if let Some(p) = &r.past {
+            // The author first: the row is cut at the window's width.
+            let mut told = format!(
+                "Bundle says  by {} \u{b7} {}",
+                review::visible(&p.author),
+                long_time(p.time)
+            );
+            if !p.approver.is_empty() {
+                told.push_str(&format!(
+                    " \u{b7} approved by {}",
+                    review::visible(&p.approver)
+                ));
+            }
+            if !p.reason.is_empty() {
+                told.push_str(&format!(" \u{b7} {}", review::visible(&p.reason)));
+            }
+            println!(
+                "objects: past of object {} revision {rev}: {} at {}",
+                self.id.unwrap_or(0),
+                p.author,
+                p.time
+            );
+            rows.push((None, None, told));
         }
         rows
     }

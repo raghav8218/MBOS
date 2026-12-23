@@ -495,6 +495,82 @@ impl Client {
         }
     }
 
+    /// The bundle of `chosen` documents and what they lead to, or (none) of everything this
+    /// person may read (ADR-0032).
+    pub fn export(&mut self, chosen: &[u64]) -> core::result::Result<Vec<u8>, Failure> {
+        let chosen = chosen.into();
+        let Reply::Exported { size, seal } = self.call(&Request::Export { chosen })? else {
+            return Err(Failure::Protocol);
+        };
+        let mut out = Vec::with_capacity(size as usize);
+        while out.len() < size as usize {
+            let offset = out.len() as u32;
+            match self.call(&Request::ExportPart { offset })? {
+                Reply::Bytes { data, .. } if !data.is_empty() => out.extend(data),
+                _ => return Err(Failure::Protocol),
+            }
+        }
+        if model::bundle::seal(&out) != seal {
+            return Err(Failure::Protocol);
+        }
+        Ok(out)
+    }
+
+    /// Hands a bundle to the service and gets what importing it would do; nothing changes
+    /// until [`Client::import`] with the plan's token.
+    pub fn plan_import(
+        &mut self,
+        bundle: &[u8],
+    ) -> core::result::Result<model::proto::Reply, Failure> {
+        let mut at = 0;
+        loop {
+            let end = bundle.len().min(at + CHUNK);
+            match self.call(&Request::ImportPart {
+                offset: at as u32,
+                data: bundle[at..end].into(),
+            })? {
+                Reply::Staged { len } if len as usize == end => at = end,
+                _ => return Err(Failure::Protocol),
+            }
+            if at == bundle.len() {
+                break;
+            }
+        }
+        let mut plan = self.call(&Request::PlanImport { after: 0 })?;
+        loop {
+            let Reply::Plan {
+                items, next, token, ..
+            } = &mut plan
+            else {
+                return Err(Failure::Protocol);
+            };
+            if *next == 0 {
+                return Ok(plan);
+            }
+            match self.call(&Request::PlanImport { after: *next })? {
+                Reply::Plan {
+                    items: more,
+                    next: n,
+                    token: t,
+                    ..
+                } if t == *token => {
+                    items.extend(more);
+                    *next = n;
+                }
+                // Something changed between two parts of the plan.
+                Reply::Plan { .. } => return Err(Failure::Service(model::Error::Conflict)),
+                _ => return Err(Failure::Protocol),
+            }
+        }
+    }
+
+    pub fn import(&mut self, token: [u8; 32]) -> core::result::Result<(), Failure> {
+        match self.call(&Request::Import { token })? {
+            Reply::Done => Ok(()),
+            _ => Err(Failure::Protocol),
+        }
+    }
+
     /// Appends `data` for the request that follows: always at least one part, so an empty
     /// file replaces what an earlier request left.
     fn stage_bytes(&mut self, data: &[u8]) -> core::result::Result<(), Failure> {

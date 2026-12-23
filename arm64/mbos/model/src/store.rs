@@ -12,6 +12,7 @@ use alloc::vec::Vec;
 
 use crate::acl::{self, Account, Acl};
 use crate::baseline::{self, Baseline};
+use crate::bundle::{self, Origin, Past};
 use crate::codec::{Reader, Writer};
 use crate::governance::{self, Candidate, Content, Draft, Governance};
 use crate::{
@@ -218,6 +219,21 @@ pub enum Change {
         baseline: u64,
         objects: Vec<(u64, u64)>,
     },
+    /// This installation's random identity, recorded once by [`crate::SYSTEM`] (ADR-0032).
+    Instance {
+        id: [u8; 16],
+    },
+    /// A piece of a bundle at `offset` (0 starts again). Without the [`Change::Import`]
+    /// that follows the last piece it means nothing.
+    ImportPart {
+        offset: u64,
+        data: Vec<u8>,
+    },
+    /// The bundle just recorded, sealed with `digest`, is imported by this person: all that
+    /// [`bundle::plan`] says, or nothing.
+    Import {
+        digest: [u8; 32],
+    },
 }
 
 impl Change {
@@ -359,6 +375,9 @@ const DECIDE: u8 = 19;
 const BASELINE: u8 = 20;
 const RESTORE_BASELINE: u8 = 21;
 const PROPOSE_OBJECT: u8 = 22;
+const INSTANCE: u8 = 23;
+const IMPORT_PART: u8 = 24;
+const IMPORT: u8 = 25;
 
 /// `(object, number)` pairs, as baselines and their restores carry them.
 pub(crate) fn encode_pairs(pairs: &[(u64, u64)], w: &mut Writer) {
@@ -540,6 +559,9 @@ impl Record {
                 encode_pairs(objects, &mut w);
                 &mut w
             }
+            Change::Instance { id } => w.u8(INSTANCE).bytes(id),
+            Change::ImportPart { offset, data } => w.u8(IMPORT_PART).u64(*offset).bytes(data),
+            Change::Import { digest } => w.u8(IMPORT).bytes(digest),
         };
         w.0
     }
@@ -674,6 +696,16 @@ impl Record {
                 baseline: r.u64()?,
                 objects: decode_pairs(&mut r, baseline::MAX_RESTORE)?,
             },
+            INSTANCE => Change::Instance {
+                id: array(r.bytes(16)?)?,
+            },
+            IMPORT_PART => Change::ImportPart {
+                offset: r.u64()?,
+                data: r.bytes(bundle::MAX_PART)?.into(),
+            },
+            IMPORT => Change::Import {
+                digest: array(r.bytes(32)?)?,
+            },
             _ => return Err(Error::Malformed),
         };
         r.end()?;
@@ -707,11 +739,13 @@ pub struct Revision {
     pub binding: Option<Reference>,
     /// File content of any kind (then `text` is empty), shared by the revisions that keep it.
     pub data: Option<Rc<Vec<u8>>>,
+    /// What the bundle it was imported from says about its making (ADR-0032).
+    pub past: Option<Rc<Past>>,
 }
 
 impl Revision {
     /// An empty first revision.
-    fn first(principal: u32, stamp: Option<Stamp>) -> Revision {
+    pub(crate) fn first(principal: u32, stamp: Option<Stamp>) -> Revision {
         Revision {
             principal,
             stamp,
@@ -723,6 +757,7 @@ impl Revision {
             schema: None,
             binding: None,
             data: None,
+            past: None,
         }
     }
 
@@ -734,6 +769,7 @@ impl Revision {
             approval: None,
             restored_from: 0,
             baseline: 0,
+            past: None,
             ..self.clone()
         }
     }
@@ -766,6 +802,8 @@ pub struct Object {
     pub revisions: Vec<Revision>,
     /// Every name it had, in order, with the time it was given (0: not dated).
     pub names: Vec<(u64, String)>,
+    /// Where it was made, if it was imported.
+    pub origin: Option<Origin>,
 }
 
 /// The number of entries in effect at `time`: those before the first one dated after it
@@ -782,6 +820,7 @@ impl Object {
             collection: String::new(),
             trashed: false,
             revisions: alloc::vec![first],
+            origin: None,
         }
     }
 
@@ -880,6 +919,12 @@ pub struct Store {
     /// Named baselines (ADR-0029), by their random identity.
     pub baselines: BTreeMap<u64, Baseline>,
     pub objects: BTreeMap<u64, Object>,
+    /// This installation's random identity (ADR-0032); copied with its journal.
+    pub instance: Option<[u8; 16]>,
+    /// The pieces of a bundle recorded so far, by whom: gone at the next other record.
+    pub(crate) staged: Option<(u32, Vec<u8>)>,
+    /// What the last record, if an import, created or changed (revision 0: a proposal).
+    pub imported: Vec<(u64, u64)>,
     projected_bytes: usize,
     /// A stamped record was applied: every later one must be stamped too.
     dated: bool,
@@ -892,7 +937,11 @@ pub struct Store {
 // Conservative payload budget; fixed per-revision allowance covers typical metadata,
 // not a precise allocator measurement. Prevent tiny records amplifying large text clones.
 const MAX_PROJECTED_BYTES: usize = 96 * 1024 * 1024;
-fn revision_cost(text: usize, properties: &Properties, schema: Option<&Schema>) -> usize {
+pub(crate) fn revision_cost(
+    text: usize,
+    properties: &Properties,
+    schema: Option<&Schema>,
+) -> usize {
     512 + text
         + properties
             .iter()
@@ -938,6 +987,19 @@ impl Store {
     pub fn check(&self, rec: &Record) -> Result<(), Error> {
         if rec.principal == 0 {
             return Err(Error::Malformed);
+        }
+        // Pieces of a bundle say nothing by themselves, not even a time.
+        if let Change::ImportPart { offset, data } = &rec.change {
+            let so_far = match &self.staged {
+                Some((by, b)) if *by == rec.principal => b.len(),
+                _ => 0,
+            };
+            let ok = rec.stamp.is_none()
+                && (*offset == 0 || *offset == so_far as u64)
+                && !data.is_empty()
+                && data.len() <= bundle::MAX_PART
+                && *offset as usize + data.len() <= bundle::MAX_BUNDLE;
+            return if ok { Ok(()) } else { Err(Error::Malformed) };
         }
         match &rec.stamp {
             None if self.dated => return Err(Error::Malformed),
@@ -1074,6 +1136,16 @@ impl Store {
             | Change::Decide { .. } => self.check_governance(rec.principal, &rec.change)?,
             Change::Baseline { .. } | Change::RestoreBaseline { .. } => {
                 self.check_baseline(rec.principal, &rec.change)?
+            }
+            Change::Instance { id } => {
+                if rec.principal != SYSTEM || self.instance.is_some() || *id == [0; 16] {
+                    return Err(Error::Malformed);
+                }
+            }
+            // Only [`Store::check`] takes a piece; the rest of an import is in its cost.
+            Change::ImportPart { .. } => return Err(Error::Malformed),
+            Change::Import { digest } => {
+                self.staged_plan(rec.principal, digest)?;
             }
             change => self.check_acl(rec.principal, change)?,
         }
@@ -1273,12 +1345,13 @@ impl Store {
             trashed,
             revisions: alloc::vec![revision],
             names: Vec::new(),
+            origin: None,
         })
     }
 
     /// Whether `by` may read (`write`: write) `id`, as [`Store::can`], and is not a person
     /// whose account is disabled.
-    fn allowed(&self, by: u32, id: u64, write: bool) -> bool {
+    pub(crate) fn allowed(&self, by: u32, id: u64, write: bool) -> bool {
         self.can(by, id, write)
             && (!self.acl.enforced() || self.acl.accounts.get(&by).is_some_and(|a| a.enabled))
     }
@@ -1637,6 +1710,11 @@ impl Store {
                 }
                 n
             }
+            Change::Instance { .. } | Change::ImportPart { .. } => 0,
+            Change::Import { digest } => {
+                let by = self.staged.as_ref().map_or(0, |s| s.0);
+                self.staged_plan(by, digest)?.1.cost
+            }
         };
         Ok(cost)
     }
@@ -1644,6 +1722,15 @@ impl Store {
     /// Checks and applies `rec`; returns the object and its new revision.
     pub fn apply(&mut self, rec: Record) -> Result<(u64, u64), Error> {
         self.check(&rec)?;
+        self.imported.clear();
+        if let Change::ImportPart { offset, data } = rec.change {
+            let staged = self.staged.get_or_insert_default();
+            if offset == 0 {
+                *staged = (rec.principal, Vec::new());
+            }
+            staged.1.extend(data);
+            return Ok((0, 0));
+        }
         self.projected_bytes += self.cost(&rec.change)? + stamp_cost(&rec);
         let principal = rec.principal;
         if let Some(t) = &rec.stamp {
@@ -1655,6 +1742,13 @@ impl Store {
         }
         self.acl.max_principal = self.acl.max_principal.max(principal);
         let stamp = rec.stamp;
+        if let Change::Import { digest } = &rec.change {
+            let (bundle, plan) = self.staged_plan(principal, digest)?;
+            self.staged = None;
+            self.imported = self.import(principal, stamp, bundle, plan);
+            return Ok((0, 0));
+        }
+        self.staged = None;
         Ok(match rec.change {
             Change::Create { id, name, text } => {
                 let first = Revision {
@@ -1954,6 +2048,13 @@ impl Store {
                     o.trashed = false;
                 }
                 (0, baseline)
+            }
+            Change::Instance { id } => {
+                self.instance = Some(id);
+                (0, 0)
+            }
+            Change::ImportPart { .. } | Change::Import { .. } => {
+                unreachable!("applied above")
             }
         })
     }

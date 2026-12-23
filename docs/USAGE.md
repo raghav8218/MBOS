@@ -65,6 +65,31 @@ Share is also Ctrl+U. Not private: files in Home (`/data/home`), and the disk im
 `proposals` (hostile clients) and three power cuts during approvals; the desktop e2e
 (screenshots mbos-32 to mbos-36).
 
+**Export and import** ([ADR-0032](adr/0032-arm64-export-and-import.md)) are in **Transfer**
+(launcher). To take documents to another installation:
+
+1. Open Transfer and leave "Everything I can read", or pick one document (it comes with what
+   it leads to). **Export** (Ctrl+E) writes `/data/home/Exports/MBOS-export-DATE.bundle` and
+   shows its seal: note the first digits.
+2. With the machine off, copy the file between the disk images:
+   `cargo xtask disk --image OLD.img get /home/Exports/NAME.bundle NAME.bundle`, then
+   `cargo xtask disk --image NEW.img mkdir /home/Exports` and
+   `cargo xtask disk --image NEW.img put NAME.bundle /home/Exports/NAME.bundle` (in the
+   staged tree; paths in the image are without `/data`).
+3. On the other installation log in, open Transfer and choose the file. Compare the seal,
+   then read what would happen: conflicts and what is not imported come first. Nothing has
+   changed yet.
+4. **Import** (Ctrl+Enter) does exactly that, all or nothing. The documents are yours and
+   private; Details shows for each revision what the bundle says of its making. For a
+   document that requires approval the change waits in Approvals for another person.
+
+History, fields, links, types and baselines come along; accounts, shares and approval settings
+do not. What you cannot read is left out without a word. The same file imported again has
+nothing to do; a later export of the same documents adds the missing revisions. A document
+changed on both sides is a conflict and stays as it is. A bundle holds up to 8 MiB; who holds
+the file can read it. Tests: `model-test.py` phases `transfer-export`, `transfer-import`,
+`transfer-again` and two power cuts during imports; desktop e2e screenshots mbos-45 to mbos-48.
+
 **Details** (under the text in Documents) shows the revision on view: its type if it has
 one, its fields (`name = value`), its links to other documents (`live`: follows the
 target's current revision; `pinned`: a fixed revision) and, as things are now, the

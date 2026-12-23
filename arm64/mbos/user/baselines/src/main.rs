@@ -413,6 +413,15 @@ impl Baselines {
         if b.shared {
             meta.push_str(" \u{b7} others may see it");
         }
+        if let Some(p) = &b.past {
+            meta.push_str(&format!(
+                " \u{b7} imported, made by {}",
+                review::visible(&p.author)
+            ));
+            if !p.reason.is_empty() {
+                meta.push_str(&format!(": {}", review::visible(&p.reason)));
+            }
+        }
         if !b.reason.is_empty() {
             meta.push_str(&format!(" \u{b7} {}", b.reason));
         }

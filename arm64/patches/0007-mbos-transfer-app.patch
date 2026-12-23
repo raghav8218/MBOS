@@ -1,0 +1,45 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index ed7c194..bebb084 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -391,6 +391,16 @@ dependencies = [
+  "vibe-text",
+ ]
+ 
++[[package]]
++name = "transfer"
++version = "0.1.0"
++dependencies = [
++ "mbos-client",
++ "vibe-app",
++ "vibe-rt",
++ "vibe-ui",
++]
++
+ [[package]]
+ name = "true"
+ version = "0.1.0"
+diff --git a/assets/etc/apps.conf b/assets/etc/apps.conf
+index e53488f..8d3fecb 100644
+--- a/assets/etc/apps.conf
++++ b/assets/etc/apps.conf
+@@ -28,4 +28,5 @@ System Monitor, cpu, /bin/monitor, process
+ Settings, settings, /bin/settings, network services
+ People, user, /bin/login people, model session
+ Approvals, check, /bin/review, model session approve
++Transfer, upload, /bin/transfer, model session
+ Log out, lock, /bin/login, login
+diff --git a/libs/wm/src/apps.rs b/libs/wm/src/apps.rs
+index 5c3d714..e012d5b 100644
+--- a/libs/wm/src/apps.rs
++++ b/libs/wm/src/apps.rs
+@@ -210,7 +210,8 @@ mod tests {
+                 ("/bin/objects", caps::MODEL | caps::BACKUP | caps::SESSION),
+                 ("/bin/editor", caps::MODEL),
+                 ("/bin/login people", caps::MODEL | caps::SESSION),
+-                ("/bin/review", caps::MODEL | caps::SESSION | caps::APPROVE)
++                ("/bin/review", caps::MODEL | caps::SESSION | caps::APPROVE),
++                ("/bin/transfer", caps::MODEL | caps::SESSION)
+             ]
+         );
+         assert_eq!(caps::from_name("model"), Some(caps::MODEL));

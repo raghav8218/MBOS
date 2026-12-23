@@ -10,7 +10,8 @@ use alloc::{format, string::String, vec::Vec};
 use vibe_text::diff::{Change, diff_lines};
 
 use crate::baseline::Part;
-use crate::proto::{Pending, Review};
+use crate::bundle::{Verdict, Why};
+use crate::proto::{Pending, PlanItem, Review};
 use crate::schema::Schema;
 use crate::semantic::{Properties, Reference, Value};
 use vibe_crypto::hash::{Hash, Sha256};
@@ -189,6 +190,80 @@ pub fn fingerprint(data: &[u8]) -> String {
     h.finalize().iter().map(|b| format!("{b:02x}")).collect()
 }
 
+fn quoted(s: &str) -> String {
+    match s {
+        "" => "none".into(),
+        s => format!("\u{201c}{}\u{201d}", visible(s)),
+    }
+}
+
+/// What an import does, in words, the important first; the last line says what stays out.
+pub fn import(items: &[PlanItem]) -> String {
+    let mut out = String::new();
+    let mut section = |title: &str, line: &dyn Fn(&PlanItem) -> Option<String>| {
+        let lines: Vec<String> = items
+            .iter()
+            .filter_map(|i| {
+                let kind = if i.baseline { "Baseline " } else { "" };
+                line(i).map(|l| format!("{kind}{}{l}", quoted(&i.name)))
+            })
+            .collect();
+        if lines.is_empty() {
+            return;
+        }
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(&format!("{title} ({})\n", lines.len()));
+        for l in lines {
+            out.push_str(&format!("\u{2022} {l}\n"));
+        }
+    };
+    section(
+        "Conflicts: changed here and there, left as they are here",
+        &|i| match i.verdict {
+            Verdict::Conflict { after: 0 } => Some(": different from the start".into()),
+            Verdict::Conflict { after } => Some(format!(": different after revision {after}")),
+            _ => None,
+        },
+    );
+    section("Not imported", &|i| match i.verdict {
+        Verdict::Refused(why) => Some(format!(
+            ": {}",
+            match why {
+                Why::ReadOnly => "you may only read it here",
+                Why::Depends => "it needs a revision that does not come with it",
+                Why::Type => "its fields do not fit its type here",
+                Why::Limit => "too many proposals wait, or too many baselines exist",
+                Why::Pending => "another proposal of yours waits on it: withdraw it first",
+                Why::Name => "you have a baseline of that name",
+            }
+        )),
+        _ => None,
+    });
+    section(
+        "Proposed: they require approval here",
+        &|i| match i.verdict {
+            Verdict::Propose { from } => Some(format!(": on revision {from}")),
+            _ => None,
+        },
+    );
+    section("Updated", &|i| match i.verdict {
+        Verdict::Update { from, to } => Some(format!(": revision {from} -> {to}")),
+        _ => None,
+    });
+    section("Created, private to you", &|i| {
+        (i.verdict == Verdict::Create).then(String::new)
+    });
+    section("Nothing to do", &|i| match i.verdict {
+        Verdict::Same => Some(": the same is here".into()),
+        Verdict::Newer => Some(": newer here".into()),
+        Verdict::Waiting => Some(": already proposed".into()),
+        _ => None,
+    });
+    out
+}
+
 /// Which of the proposals `waiting` is the one that was `shown` (object, number). When it is
 /// gone, decided or replaced by its proposer, none is: the next one in its place would be
 /// decided on, by a second click or key, without having been read.
@@ -221,10 +296,6 @@ pub fn proposal(
     let mut say = |s: String| {
         out.push_str(&s);
         out.push('\n');
-    };
-    let quoted = |s: &str| match s {
-        "" => "none".into(),
-        s => format!("\u{201c}{}\u{201d}", visible(s)),
     };
     if r.base == 0 {
         say("Stop requiring approval: changes are saved directly again.".into());
@@ -458,6 +529,32 @@ mod tests {
                 "ok: none -> yes",
                 "turn: link to Quote (object 4), revision 2 -> \u{201c}no\u{201d}",
             ]
+        );
+    }
+
+    #[test]
+    fn an_import_says_what_stays_out_first() {
+        let item = |name: &str, verdict| PlanItem {
+            at: 1,
+            baseline: name == "B",
+            name: name.into(),
+            verdict,
+        };
+        let text = import(&[
+            item("New", Verdict::Create),
+            item("Same", Verdict::Same),
+            item("X", Verdict::Conflict { after: 2 }),
+            item("B", Verdict::Refused(Why::Depends)),
+            item("G", Verdict::Propose { from: 4 }),
+            item("U", Verdict::Update { from: 1, to: 3 }),
+        ]);
+        let at = |s: &str| text.find(s).unwrap_or_else(|| panic!("{s}: {text}"));
+        assert!(
+            at("\u{201c}X\u{201d}: different after revision 2") < at("Not imported (1)")
+                && at("Baseline \u{201c}B\u{201d}: it needs")
+                    < at("\u{201c}G\u{201d}: on revision 4")
+                && at("revision 1 -> 3") < at("Created, private to you (1)")
+                && at("\u{201c}New\u{201d}") < at("the same is here")
         );
     }
 

@@ -196,7 +196,8 @@ for i, cut in enumerate([2, 5]):
     check("MBOS MODEL BASELINES-VERIFY PASS" in text, f"baseline cut {i}: MBOS MODEL BASELINES-VERIFY PASS")
     m = re.search(r"MBOS RECOVERED REVISION (\d+)", text)
     rec = int(m.group(1)) if m else -1
-    check(acked <= rec <= acked + 1, f"baseline cut {i}: {rec} baselines recovered, {acked} acknowledged")
+    # The guest runs ahead of the lines read here: more than `acked` may be complete.
+    check(rec >= acked, f"baseline cut {i}: {rec} baselines recovered, {acked} acknowledged")
     os.remove(img)
 img = persons_img
 

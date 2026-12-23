@@ -20,9 +20,8 @@ report, a contract and a configuration file, and a service runs with it. When it
 In MBOS every piece of information is a **model object** with an identity, an owner and a
 history, stored in one **append-only journal**: the authoritative source of truth (ASOT).
 
-- **Documents reference values instead of copying them.** A report says "Budget
-  `{{budget:value}}`" and always shows the current value. A contract can instead *pin* the
-  value approved at a given revision.
+- **Documents link to information instead of copying it.** A report links to the budget and
+  follows its current revision. A contract can instead *pin* the revision that was approved.
 - **Every change is traceable.** Who changed what, when, and with what authority. The journal is
   hash-chained, so tampering is detectable, and any past state can be rebuilt.
 - **Impact before change.** Ask "what depends on this?" and get a preview before committing.
@@ -32,11 +31,11 @@ history, stored in one **append-only journal**: the authoritative source of trut
   changes; a person approves them.
 
 ```text
-budget = 50 000  ──► report   "Budget 50 000"   (live reference)
-                 └─► contract "Budget 50 000"   (pinned to revision 1)
+budget, revision 1 (50 000)  ◄── report    live link: leads to revision 1
+                             ◄── contract  pinned to revision 1
 
-budget = 60 000  ──► report   "Budget 60 000"   updated automatically
-                 └─► contract "Budget 50 000"   unchanged, as approved
+budget, revision 2 (60 000)  ◄── report    the same link now leads to revision 2
+        revision 1           ◄── contract  still revision 1, as approved
 impact(budget)   =   [report]
 ```
 

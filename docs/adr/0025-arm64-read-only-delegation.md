@@ -45,6 +45,5 @@ and nothing more.
 - The channel counts against the principal's channel quota. Revocation refuses its
   requests, like the principal's other channels (`thread_target_revoked`), but its slot
   stays held until the client closes it, so queued replies stay charged to modeld.
-- Residual, unchanged and restated: authorization is principal-wide, so what Thread can
-  read equals what Documents can read, which until the durable ACL (P0) is everything.
-  No per-object read restriction exists for a broad channel to filter.
+- Residual, restated: what Thread can read equals what Documents can read. When this was
+  decided that was everything; since ADR-0027 it is what the person may read.

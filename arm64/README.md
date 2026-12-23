@@ -1,6 +1,6 @@
 # MBOS ARM64 foundation experiment
 
-The original MBOS Linux and x86-64 native profiles remain intact. This directory
+MBOS runs only here (ADR-0026). This directory
 pins the complete upstream vibeOS source as a git submodule, not a fork of the
 MBOS data model. See upstream LICENSE (MIT) and assets/fonts for OFL notices.
 No upstream functionality is yet claimed as MBOS semantic or security parity.
@@ -97,8 +97,8 @@ Model core schemas: `mbos-model::schema` defines bounded declarative property ru
 A schema is a revision of an existing object, and an instance pins a schema
 revision. BindSchema changes schema revision and properties atomically; a
 subsequent Properties record must satisfy the pinned schema. Older document
-records remain readable. This core is not yet exposed through guest IPC or UI;
-no schema administrator grants, inheritance or relation endpoint rules yet.
+records remain readable. Types are exposed
+over IPC and in Documents (ADR-0023); no inheritance or relation endpoint rules yet.
 
 `mbos-model::graph` derives potential transitive impact from current live
 references; pinned references and schema bindings do not propagate changes.
@@ -112,14 +112,14 @@ Core helpers `journal::replay_at`, `trace::{incoming,outgoing}` and
 must be held by the trusted service, not accepted from an untrusted client;
 service integration and independently authenticated approval remain required.
 
-Native clients can call Client::trace, Client::impact and Client::preview_text through modeld. Reports with more than 256 entries are refused, not silently truncated. Preview is informational and bounded to 48 KiB; it does not approve or commit a change. Trace is at the current journal snapshot; historical source revisions are selectable, historical baseline IPC is not yet implemented. Current launcher grants remain principal-wide.
+Native clients can call Client::trace, Client::impact and Client::preview_text through modeld. Reports with more than 256 entries are refused, not silently truncated. Preview is informational and bounded to 48 KiB; it does not approve or commit a change. Trace is at the current journal snapshot; historical source revisions are selectable. What a channel may read or write is decided per object for the person it is bound to (ADR-0027).
 
-Documents delegates only the selected object to Editor using Client::delegate_object. Scoped clients can read and (if granted) change that object, not create other objects, access global journal usage, backup, or widen their scope by redelegation. Launcher-bound channels remain broad for the local user. This is channel attenuation, not a durable ACL system.
+Documents delegates only the selected object to Editor using Client::delegate_object. Scoped clients can read and (if granted) change that object, not create other objects, access global journal usage, backup, or widen their scope by redelegation. Launcher-bound channels reach whatever their person may (ADR-0027); the scope of a delegated channel is not durable.
 
-Native semantic editing: Client::properties reads an exact revision (0=current); Client::write_properties replaces the complete typed map with an expected base revision. Only broad writer channels may mutate properties for now. Scoped readers receive Denied if any reference or schema binding is hidden; trace remains filtered. Schema definition and binding administration are still core-only. Preview validation before property commit is not an independent approval.
+Native semantic editing: Client::properties reads an exact revision (0=current); Client::write_properties replaces the complete typed map with an expected base revision. Only broad writer channels may mutate properties for now. Scoped readers receive Denied if any reference or schema binding is hidden; trace remains filtered. Preview validation before property commit is not an independent approval.
 
-Governed text commits: trusted Control::bind_governance creates proposal-only or approval-only channels. Request::ProposeText/ReviewProposal/ApproveProposal use distinct principals and one-use pending proposals bound to the journal head. ApprovedText journals the change and approval together. Legacy broad writers remain direct writers; this is not mandatory governance of all writes or a human approval UI. Pending proposals are volatile and bounded to 16 (one per proposer).
+Governed text commits: trusted Control::bind_governance creates proposal-only or approval-only channels. Request::ProposeText/ReviewProposal/ApproveProposal use distinct principals and one-use pending proposals bound to the journal head. ApprovedText journals the change and approval together. This path does not bind broad writers; a document that requires approval (ADR-0028) does, with durable proposals and approval in Documents. Pending proposals of this path are volatile and bounded to 16 (one per proposer).
 
-Backup restoration now stages a protected sibling and publishes with filesystem rename/sync instead of truncating the active journal. Existing restore tests still run; dedicated crash testing of restore itself is pending.
+Backup restoration now stages a protected sibling and publishes with filesystem rename/sync instead of truncating the active journal. Its crash testing is described next.
 
 Restore crash acceptance is part of `python3 arm64/model-test.py "$STAGE"`: independent cloned disk per serial phase trigger, exact journal comparison before reboot, filesystem consistency, guest service verification and orphan staging cleanup. Expected `MBOS MODEL ACCEPTANCE PASS`. Serial triggers are asynchronous; only post-acknowledgement cuts require the target journal, all earlier cuts permit either complete state.

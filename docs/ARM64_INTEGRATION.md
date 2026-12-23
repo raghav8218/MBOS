@@ -44,7 +44,7 @@ access; real screenshot and negative tests. Preserve ordinary file
 interop, but derived exports must not become competing authoritative copies.
 First slice (create/open/edit/save/history/restore, second app, stale and
 unauthorized rejection, reboot): `cargo xtask e2e --only mbos` in the MBOS tree.
-Search, live/pinned references and export are not implemented yet.
+Search, live and pinned references, types, import and export followed (ADR-0022 to ADR-0024).
 
 A4: repeat the MBOS ASC acceptance on ARM64, including hostile client and
 recovery scenarios. ARM64 was chosen as the only platform without a parity

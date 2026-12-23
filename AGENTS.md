@@ -81,7 +81,7 @@ verified evidence only. Do not claim traceability from revision history alone.
 Functionality may grow again, following
 docs/superpowers/specs/2026-12-08-asot-applications-design.md. Integrity,
 authorization, recovery, resource-bound and regression defects still take
-priority over features. P0 items (durable ACL, mandatory governance) and the
-H3 independent review remain open risks.
+priority over features. The P0 items (durable ACL, mandatory governance) are in
+(ADR-0027, ADR-0028); the H3 independent review remains an open risk.
 Require full green ARM64 CI and independent review of trust boundaries;
 record residual risks explicitly. Never confuse a mitigation with full closure.

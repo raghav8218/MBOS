@@ -277,16 +277,16 @@ Comparison with ordinary files (`python3 arm64/challenge/compare.py "$STAGE"`, m
 
 MBOS is clearly better than copies. On this one change it is not measurably better than one source file with a build, which already follows the same idea; the difference this comparison does not measure is persons, approval, pins to a revision and history in the same place.
 
-First research release, prepared up to the signature: version `v0.5.0-research.1` proposed (a pre-release of 0.5, whose milestone is open), [release notes](RELEASE_NOTES.md), [procedure](RELEASING.md), changelog. Nothing is signed, tagged or published: those steps are the owner's. Built on 2026-12-23 from a clean `git clone --recurse-submodules` of commit `c2da5e0` with `bash arm64/release/build.sh v0.5.0-research.1`: two builds in two directories gave the same bytes, on one machine (x86-64 Linux); another machine or system was not tried. Later commits that change only documents leave these two files as they are:
+First research release, prepared up to the signature: version `v0.5.0-research.1` proposed (a pre-release of 0.5, whose milestone is open), [release notes](RELEASE_NOTES.md), [procedure](RELEASING.md), changelog. Nothing is signed, tagged or published: those steps are the owner's. Built on 2026-12-23 (UTC) from a clean `git clone --recurse-submodules` of commit `c1e2461` with `bash arm64/release/build.sh v0.5.0-research.1`: two builds in two directories gave the same bytes, on one machine (x86-64 Linux); another machine or system was not tried. Later commits that change only documents leave these two files as they are:
 
 | File | SHA-256 |
 |---|---|
 | `mbos-v0.5.0-research.1-arm64-kernel.bin` | `76c36216126386e4a027e1a63a5363c093d25b317c36316a19ae9ba1d42c7aa4` |
-| `mbos-v0.5.0-research.1-arm64-system.img` | `86edecc24c956625424d6edfb61053b3d0348c9ce69bf16553425af6a6b8992f` |
+| `mbos-v0.5.0-research.1-arm64-system.img` | `a137be5c33b29cbb9ec5d5860c651bd1ea46f1aa95d5805994e89eaf345489aa` |
 
 The list of contents (SPDX 2.3) names 82 packages: no crate from outside the two repositories and Rust's core libraries; it was not run through an SPDX validator. The build found one thing to correct: the upstream tool copies the CA bundle of the build machine into the image, here the roots of the network proxy of the development host included; release images carry none.
 
-Walkthrough of that build, under QEMU 8.2.2 without hardware acceleration, driven through QEMU's input and screen interface; each screenshot was inspected:
+Walkthrough (first six steps on that build; the demo on `c2da5e0`, from which it differs in the comparison of contents in bundles and in the release scripts), under QEMU 8.2.2 without hardware acceleration, driven through QEMU's input and screen interface; the screenshots were inspected:
 
 | Step | Result |
 |---|---|
@@ -302,3 +302,22 @@ Walkthrough of that build, under QEMU 8.2.2 without hardware acceleration, drive
 Five journals written by `master` before this work (up to 268 records) also open in the engine. The README and the manual did not mention the first account; corrected.
 
 Issue #1 (portable workspace, ADR-0001): met by the ARM64 layout. The core is a library crate of its own, `no_std` and tested on the host (`arm64/mbos/model`); client, programs and host tools are separate crates around it (`client`, `user/*`, `xtask`); tests and the formatting gate run in CI. The command line program it asked for went with the Linux profile (ADR-0026) and is not coming back.
+
+Final gate of the [work order](opus-prompt-evolution.md), M0 to M8. The commit merged for each milestone had its own complete ARM64 run, both jobs green, and so had each merge on `master`:
+
+| Milestone | Commit | ARM64 run |
+|---|---|---|
+| M0 audit | `366a098` | [51362065838](https://github.com/timetravel0/MBOS/actions/runs/51362065838) |
+| M1 baselines | `75cb4f4` | [51375395842](https://github.com/timetravel0/MBOS/actions/runs/51375395842) |
+| M2 whole-object governance | `1039513` | [51422565088](https://github.com/timetravel0/MBOS/actions/runs/51422565088) |
+| M3 residuals | `f39546a` | [51429234300](https://github.com/timetravel0/MBOS/actions/runs/51429234300) |
+| M4 export and import | `ce875a5` | [51440535668](https://github.com/timetravel0/MBOS/actions/runs/51440535668) |
+| M5 agents, and first review of ADR-0031 to 0033 | `e7eb057` | [51448636373](https://github.com/timetravel0/MBOS/actions/runs/51448636373) |
+| M6 Challenge Suite | `ea73512` | [51450654032](https://github.com/timetravel0/MBOS/actions/runs/51450654032) |
+| M7 release, and second review | `c1e2461` | [51456304980](https://github.com/timetravel0/MBOS/actions/runs/51456304980) |
+
+At `c1e2461`: 147 model host tests (90 at the start), 5 random (3), 9 of the Challenge Suite (0), MBOS MODEL ACCEPTANCE PASS with 151 checks (86), desktop e2e 709 checks with 292 of MBOS (644, 227), kitchen thread 23 (23). The commit of this entry changes this file only and has a complete run of its own before it is merged.
+
+Independent review of trust boundaries: ADR-0025, 0029, 0030 and H3 at `5e3ac54`; ADR-0031, 0032 and 0033 at `6805363`; the fixes, the release scripts and the oracles at `a76b89e` (no Critical, 2 Important, 11 Minor: stale release files of an earlier build, removed; ASC-07 reported too generously, corrected above; the Minor ones fixed or stated). The last fixes, in `c1e2461`, were not reviewed again. All reviews were made by separate agents of the same kind as the author, by reading and with tests on the host: not by a person, and not by attacking a running guest.
+
+Open, for the owner to decide: encryption at rest and trust in the compositor ([design note](superpowers/specs/2026-12-23-encryption-and-session-binding-design.md)). Open, known and not closed: `/data/home` shared by every person; programs, agents included, without a sandbox; a window over Approvals can mislead; an administrator can approve with a second account; programs started from the console or sshd survive log out; failed logins delay everyone; no journal quota per person and no compaction; bundles not signed; requests refused to an agent not audited; memory of a bundle while planned; one build machine tried for reproducibility; the commands for signing not exercised, for want of a key; no real hardware, no hardware-accelerated QEMU and no macOS tried in this work.

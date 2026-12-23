@@ -295,7 +295,7 @@ index e2a1a7f..c61f92a 100644
                  true
              }
 +            // A document that requires approval (ADR-0028): kept as a proposal, the
-+            // document unchanged until another person approves it in Documents.
++            // document unchanged until another person approves it in Approvals.
 +            Err(Failure::Proposed(n)) => {
 +                self.doc.saved_rev = ui.text_revision(self.area);
 +                ui.text_break_undo(self.area);
@@ -304,7 +304,7 @@ index e2a1a7f..c61f92a 100644
 +                self.info(
 +                    ui,
 +                    "Waiting for approval",
-+                    &format!("“{}” requires approval: your text is kept as a proposal, and the document changes when another person approves it in Documents.", self.name()),
++                    &format!("“{}” requires approval: your text is kept as a proposal, and the document changes when another person approves it in Approvals.", self.name()),
 +                );
 +                true
 +            }

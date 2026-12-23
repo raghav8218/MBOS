@@ -664,6 +664,9 @@ fn asc_06_baselines_and_tampering() {
         let removed = [&w.bytes[..f.start], &w.bytes[f.end..]].concat();
         assert!(replay(&removed).is_err(), "removed record");
     }
+    let mut edited = w.bytes.clone();
+    *edited.last_mut().unwrap() ^= 1;
+    assert_eq!(replay(&edited).unwrap().records, frames.len() as u64 - 1);
     // Cut at a record, or written again from the start: only a head kept elsewhere tells.
     let kept = w.head;
     let cut = replay(&w.bytes[..frames[frames.len() - 2].end]).unwrap();
@@ -684,7 +687,7 @@ fn asc_06_baselines_and_tampering() {
         "graph.txt",
         GRAPH,
         format!(
-            "each of {} records edited or removed: refused; a cut tail and a journal written again are told apart by a head kept elsewhere (supplied by the test)",
+            "each of {} records but the last edited or removed: refused; the last one, damaged, is dropped as an interrupted write; a cut tail and a journal written again are told apart by a head kept elsewhere (supplied by the test)",
             frames.len() - 1
         ),
     );
@@ -695,21 +698,29 @@ fn asc_07_authority() {
     let (mut w, _, _) = play(GRAPH);
     let id = w.ids["need"];
     let before = w.head;
-    for i in 0..100u64 {
-        let r = match i % 4 {
-            0 => {
-                let change = Change::Share {
-                    id,
-                    to: BRUNO,
-                    edit: true,
-                };
-                w.go(BRUNO, change).err()
-            }
-            // The service refuses a write without the right before the store sees it.
-            _ => (!w.store.can(BRUNO, id, i % 2 == 0)).then_some(Error::Denied),
-        };
-        assert_eq!(r, Some(Error::Denied));
+    // What the engine itself refuses to record from anyone but the owner.
+    let records = [
+        Change::Share {
+            id,
+            to: BRUNO,
+            edit: true,
+        },
+        Change::Share {
+            id,
+            to: BRUNO,
+            edit: false,
+        },
+        Change::Unshare { id, to: BRUNO },
+        Change::Govern { id, on: true },
+    ];
+    let refused = records.len();
+    for change in records {
+        assert_eq!(w.go(BRUNO, change), Err(Error::Denied));
     }
+    // Reading and writing are refused by the service, which asks this rule first.
+    let hidden: Vec<u64> = w.ids.values().copied().collect();
+    let can = |i: &&u64| w.store.can(BRUNO, **i, false) || w.store.can(BRUNO, **i, true);
+    assert_eq!(hidden.iter().filter(can).count(), 0);
     assert_eq!(w.head, before);
     let share = Change::Share {
         id,
@@ -725,7 +736,10 @@ fn asc_07_authority() {
         "ASC-07.authority",
         "graph.txt",
         GRAPH,
-        "100 attempts without the right refused (25 as records, 75 by the access rule the service asks first), nothing recorded; of two edits on one revision exactly one wins".into(),
+        format!(
+            "{refused} records sharing or governing another's document refused; the access rule denies reading and writing all {} (that the service applies it: mbos-test persons); of two edits on one revision exactly one wins",
+            hidden.len()
+        ),
     );
 }
 
@@ -807,6 +821,8 @@ fn comparator() {
         .filter(|&&i| says(&w.store, i) != n["before"] as i64)
         .count();
     println!(
-        "COMPARATOR setup={links} steps={steps} stale={wrong_live} overwritten={wrong_pinned} known_before={known}"
+        "COMPARATOR setup={} steps={steps} stale={wrong_live} overwritten={wrong_pinned} known_before={known}",
+        // The type, its definition, the budget and its binding.
+        links + 4,
     );
 }

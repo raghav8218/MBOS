@@ -15,6 +15,7 @@ data=${MBOS_DATA:-$PWD/mbos-data.img}
 [ -e "$data" ] || dd if=/dev/zero of="$data" bs=1 count=0 seek=268435456 2>/dev/null   # blank: formatted at first boot
 accel=(-accel tcg,thread=multi -cpu cortex-a72)
 if [ "$(uname -sm)" = "Darwin arm64" ]; then accel=(-accel hvf -cpu host); fi
+data=${data//,/,,}   # QEMU separates options with commas
 exec qemu-system-aarch64 -machine virt,gic-version=3 "${accel[@]}" -smp 1 -m 512M \
   -nodefaults -no-reboot -serial stdio -monitor none -global virtio-mmio.force-legacy=false \
   -kernel "$kernel" -initrd "$system" \

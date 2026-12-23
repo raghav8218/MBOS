@@ -40,8 +40,11 @@ digests on your machine with those of the release before signing.
 
 ## 3. Sign, tag and publish (the owner)
 
+The commit in the list of contents must be the one to tag; if not, build again:
+
 ```sh
 cd dist/v0.5.0-research.1
+grep documentNamespace *.spdx.json        # ends with COMMIT
 ssh-keygen -Y sign -f ~/.ssh/YOUR_KEY -n mbos-release SHA256SUMS      # SHA256SUMS.sig
 echo "OWNER_EMAIL $(cat ~/.ssh/YOUR_KEY.pub)" > allowed_signers
 ssh-keygen -Y verify -f allowed_signers -I OWNER_EMAIL -n mbos-release -s SHA256SUMS.sig < SHA256SUMS

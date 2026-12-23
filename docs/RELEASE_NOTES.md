@@ -89,5 +89,6 @@ The first start formats a blank `mbos-data.img` and adds the guide. Create the f
 | `LICENSES.txt` | MBOS Apache-2.0, vibeOS MIT, fonts OFL-1.1, Rust libraries |
 | `SHA256SUMS` | digests of all of these |
 
-`bash arm64/release/build.sh v0.5.0-research.1` at the tag builds the same bytes: see
+`bash arm64/release/build.sh v0.5.0-research.1` at the tag gave the same bytes
+twice on one machine; compare yours: see
 [RELEASING](https://github.com/timetravel0/MBOS/blob/master/docs/RELEASING.md).

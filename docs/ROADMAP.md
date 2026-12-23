@@ -245,19 +245,19 @@ ASOT Challenge Suite, oracles that run (`cargo test --locked -p mbos-model --tes
 
 | Oracle | Result | Detail, or what is missing |
 |---|---|---|
-| ASC-01.single-source | pass | `budget.txt` (sha256 `1385bf99513ae934…`): one record; 80 live documents say 60000, 20 pinned 50000, also after replay; 3 invalid updates refused |
+| ASC-01.single-source | pass | `budget.txt` (sha256 `1385bf99513ae934…`): one record; 80 live links lead to 60000, 20 pinned to 50000, also after replay (the documents hold links, not figures); 3 invalid updates refused |
 | ASC-01.interfaces, .units | fail | one interface only; no units or dates as value types |
 | ASC-02.exact-graph | pass | `graph.txt` (sha256 `d42de4678efd3268…`): 24 answers equal the hand-written truth over 8 objects |
-| ASC-02.large-graph | pass, in part refused | generated, 10,000 objects and 50,000 links: links exact for 104 sampled objects; impact exact for 17 and refused as too large for 87, never partial |
+| ASC-02.large-graph | pass, in part refused | generated, 10,000 objects and 50,000 links: outgoing links exact for 104 sampled objects; impact exact for 17 and refused as too large for 87, never partial |
 | ASC-02.relation-types | fail | relations are field names, not declared types with allowed ends |
-| ASC-03.no-mutation, .stale-preview | pass | `graph.txt`: two previews on one snapshot, model and head unchanged; a preview authorizes nothing else, nor its own change after any other |
+| ASC-03.no-mutation, .stale-preview | pass | `graph.txt`: two previews on one snapshot, model and head unchanged; a preview authorizes nothing else, nor its own change after any other. This is a helper of the engine: the service binds with its own tokens, tested in `model-test.py` (`proposals`, `agents`) |
 | ASC-03.rules | fail | no field-level rules, thresholds or outcomes |
 | ASC-04.coverage | fail | no evidence lifecycle, coverage or release gate |
 | ASC-05.revalidation | fail | no evidence lifecycle or field-level invalidation; effects are simulated |
 | ASC-06.baseline-traversal | pass | `graph.txt`: 3 baselines, 24 frozen revisions equal the model rebuilt at their journal head |
-| ASC-06.tampering | pass | each of 26 records edited or removed is refused; a cut tail or a rewritten journal is found only against a head kept elsewhere, which the test supplies |
+| ASC-06.tampering | pass | each of 26 records edited or removed is refused; the 27th and last, damaged, is dropped as an interrupted write; a cut tail or a rewritten journal is found only against a head kept elsewhere, which the test supplies |
 | ASC-06.checkpoint, .render | fail | the system keeps no head outside the machine; no baseline rendered as files |
-| ASC-07.authority | pass | `graph.txt`: 100 attempts without the right refused, nothing recorded; of two edits on one revision one wins |
+| ASC-07.authority | pass | `graph.txt`: 4 records sharing or governing another's document refused, and the access rule denies reading and writing all 8; that the service applies the rule is shown by `mbos-test persons`, not here; of two edits on one revision one wins. (First recorded as "100 attempts": 75 of them only asked the rule and the rest were one record repeated; corrected after review) |
 | ASC-07.batch, .transfer | fail | no atomic change of several objects by an application, no operation identifiers; ownership cannot be transferred |
 | ASC-08.system-model | fail | services, configuration and observed state are not objects |
 | ASC-09.portability | pass | `graph.txt`: 30 answers on another installation equal those here; importing again does nothing; editing goes on |
@@ -273,7 +273,7 @@ Comparison with ordinary files (`python3 arm64/challenge/compare.py "$STAGE"`, m
 | Search and replace | 100 | 1 | 0 | 25 | 0 |
 | Replace over a list kept by hand | 180 | 1 | 0 | 0 | 80 |
 | One source file and a build script | 102 | 2 | 0 | 0 | 80 |
-| MBOS | 100 | 1 | 0 | 0 | 80 |
+| MBOS | 104 | 1 | 0 | 0 | 80 |
 
 MBOS is clearly better than copies. On this one change it is not measurably better than one source file with a build, which already follows the same idea; the difference this comparison does not measure is persons, approval, pins to a revision and history in the same place.
 

@@ -1,0 +1,55 @@
+# Making a release
+
+A release is a commit on `master` whose ARM64 run is green ([ROADMAP](ROADMAP.md)), built twice,
+walked through, and signed by the owner. No script and no agent holds the key.
+
+## 1. Build
+
+```sh
+git clone --recurse-submodules https://github.com/timetravel0/MBOS.git && cd MBOS
+bash arm64/release/build.sh v0.5.0-research.1
+```
+
+Needs git, rustup (the toolchain is pinned and installed by it) and python3. Two copies of the
+commit are staged in different directories and built from nothing; the script fails unless
+kernel and system image are the same bytes. Expected: `two builds, same bytes: kernel.bin system.img`,
+then the digests and the commands of step 3. The files are in `dist/VERSION`.
+
+The system image depends on the commit, the pinned vibeOS and the pinned toolchain. By default the upstream
+build copies the CA bundle of the machine into the image; here it gets none, so the image
+does not trust the roots of a company or a proxy that happen to be on the build machine.
+An image you build with `run.sh` has your machine's roots: look at
+`target/vibeos/release/roots.txt` in the staged tree, and do not hand that image to others.
+
+What this does not show: that another processor architecture or operating system gives the same bytes. Compare the
+digests on your machine with those of the release before signing.
+
+## 2. Walk through
+
+| Step | Expected |
+|---|---|
+| `cd dist/VERSION && sha256sum -c SHA256SUMS` | `OK` for each file |
+| `bash boot.sh` in an empty directory with the files | a new `mbos-data.img`; the desktop with its panel; no line with `panic` on the console |
+| Open **Documents** in the launcher | the Log in window, asking for the first account |
+| Name, password twice, Enter | Documents with the guide, nine documents |
+| New document, text, Ctrl+S in the Editor | revision 2 in Documents |
+| Close QEMU, `bash boot.sh` again, log in | the document and its history |
+| `bash arm64/run.sh --thread-demo` in the clone, Documents, first account | the kitchen thread, seven documents, **Decisioni cucina** selected |
+| **Ctrl+G** | sources on the left, **Budget cucina** and **Ordine lavori** on the right, **Verbale riunione** pinned at revision 2 |
+| `MBOS_DATA=copy-of-an-older-disk.img bash boot.sh` | its documents and history |
+
+## 3. Sign, tag and publish (the owner)
+
+```sh
+cd dist/v0.5.0-research.1
+ssh-keygen -Y sign -f ~/.ssh/YOUR_KEY -n mbos-release SHA256SUMS      # SHA256SUMS.sig
+echo "OWNER_EMAIL $(cat ~/.ssh/YOUR_KEY.pub)" > allowed_signers
+ssh-keygen -Y verify -f allowed_signers -I OWNER_EMAIL -n mbos-release -s SHA256SUMS.sig < SHA256SUMS
+git tag -s v0.5.0-research.1 COMMIT -m "MBOS v0.5.0-research.1, research release"
+git push origin v0.5.0-research.1
+gh release create v0.5.0-research.1 --prerelease --title "MBOS v0.5.0-research.1" --notes-file RELEASE_NOTES.md *
+```
+
+Expected from the verification: `Good "mbos-release" signature`. `git tag -s` uses the key in
+`user.signingkey` (with `gpg.format ssh` for an SSH key). Publish the public key where people already know you, not only beside
+the files it signs.

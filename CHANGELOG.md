@@ -1,5 +1,33 @@
 # Changelog
 
+## v0.5.0-research.1 (proposed; tagged only by the owner)
+First research release. What it is not and its limits: [release notes](docs/RELEASE_NOTES.md).
+Evidence: [ROADMAP](docs/ROADMAP.md).
+
+- **Agents** ([ADR-0033](docs/adr/0033-arm64-governed-agents.md)): grants to one document,
+  proposals, effects carried out once by a simulated receiver, audit. Apps Agent grants and a
+  scripted agent.
+- **Export and import** ([ADR-0032](docs/adr/0032-arm64-export-and-import.md)): identities,
+  history, links, types and baselines to another installation; plan first. App Transfer.
+- **Sessions and approval** ([ADR-0031](docs/adr/0031-arm64-session-and-approval-hardening.md)):
+  another person's proposal is decided only in Approvals; Log out ends every program of the
+  session; password checks no longer hold up the service.
+- **Whole-object approval** ([ADR-0030](docs/adr/0030-arm64-whole-object-proposals.md)): every
+  part of a governed document changes only by an approved proposal. App Approvals.
+- **Baselines** ([ADR-0029](docs/adr/0029-arm64-baselines.md)): named states, their trace,
+  comparison and restore. App Baselines.
+- **Mandatory approval** ([ADR-0028](docs/adr/0028-arm64-mandatory-governance.md)) and
+  **persons and shares** ([ADR-0027](docs/adr/0027-arm64-persons-and-object-acl.md)).
+- Runnable oracles of the [Challenge Suite](docs/ASOT_CHALLENGE_SUITE.md) and a comparison with
+  ordinary files (`arm64/challenge/compare.py`).
+- Release files built twice and compared, list of contents, licences
+  ([RELEASING](docs/RELEASING.md)).
+- Fixed, found by the independent review: a proposal of the largest size left a journal that did
+  not open at the next start (present since proposals exist); see
+  [ADR-0030](docs/adr/0030-arm64-whole-object-proposals.md).
+- Journals written by `master` before this work open unchanged; a journal written by this version does not open
+  in an earlier one.
+
 ## ARM64 only (ADR-0026, 2026-12-12)
 - Removed the Linux profile (`src/`, `tests/`, `boot/`, `workspace/`, `tools/`, `examples/`) and the native x86-64 kernel (`native/`); their last state is tag `linux-final`. Links below to removed files resolve at that tag.
 - `arm64/mbos/model/src/capability.rs` is a real file instead of a symlink into the host core.

@@ -208,8 +208,8 @@ machine's clock and can be set by its administrator: it says when, not who vouch
 bash arm64/run.sh --thread-demo
 ```
 
-Open **Documents** from the desktop launcher. **Decisioni cucina** is selected on
-startup. Click **Thread** or press **Ctrl+G**. The centre of the graph is the
+Open **Documents** from the desktop launcher and create the first account when asked.
+**Decisioni cucina** is selected on startup. Click **Thread** or press **Ctrl+G**. The centre of the graph is the
 selected document. On the left are its sources: **Planimetria cucina**, **Impresa
 Rossi** and **Preventivo cucina**. On the right, **Budget cucina** uses the decision
 directly and **Ordine lavori** uses it via the budget. **Verbale riunione** keeps
@@ -258,6 +258,7 @@ acceptance requirements.
 - [ARM64-only decision](adr/0026-arm64-only.md)
 - [Licensing](LICENSING.md)
 - [Contributing](../CONTRIBUTING.md)
+- [Release notes](RELEASE_NOTES.md) and [how a release is made](RELEASING.md)
 
 MBOS does not claim SysML conformance or novelty of its individual mechanisms. Its research hypothesis is that integrating them into an operating environment yields measurable benefits.
 

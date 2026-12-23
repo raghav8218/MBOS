@@ -50,7 +50,8 @@ git clone --recurse-submodules https://github.com/timetravel0/MBOS.git && cd MBO
 bash arm64/run.sh --thread-demo
 ```
 
-Open **Documents** from the launcher: a synthetic kitchen-renovation thread is loaded. Press
+Open **Documents** from the launcher and create the first account when asked (a throwaway name
+and password): a synthetic kitchen-renovation thread is loaded. Press
 **Ctrl+G** to see what the selected document rests on and what depends on it. Every feature is
 covered step by step, with expected results, in the **[usage and test manual](docs/USAGE.md)**.
 
@@ -58,6 +59,8 @@ covered step by step, with expected results, in the **[usage and test manual](do
 
 - Not production software and not a security product: a research prototype.
 - Not its own kernel: it runs on a pinned upstream ARM64 kernel and runtime (vibeOS).
+- Not encrypted: whoever holds the disk image reads it. The compositor is trusted to say who is
+  at the desk.
 - Not a claim that its individual mechanisms are new. The hypothesis is that integrating them
   into one operating environment gives measurable benefits.
 
@@ -80,6 +83,7 @@ is stated, with CI evidence for each claim.
 | How it is judged | [ASOT Challenge Suite](docs/ASOT_CHALLENGE_SUITE.md), [Requirements](docs/REQUIREMENTS.md), [Use cases](docs/USE_CASES.md) |
 | Related work | [Prior art](docs/PRIOR_ART.md) |
 | Every command | [Usage and test manual](docs/USAGE.md) |
+| Releases | [Release notes](docs/RELEASE_NOTES.md), [how one is made](docs/RELEASING.md) |
 | Contributing | [CONTRIBUTING](CONTRIBUTING.md), [CHANGELOG](CHANGELOG.md) |
 
 ## License

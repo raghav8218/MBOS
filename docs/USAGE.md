@@ -65,6 +65,12 @@ Share is also Ctrl+U. Not private: files in Home (`/data/home`), and the disk im
 `proposals` (hostile clients) and three power cuts during approvals; the desktop e2e
 (screenshots mbos-32 to mbos-36).
 
+**Challenge Suite.** `cargo test --locked -p mbos-model --test challenge -- --nocapture
+--test-threads=1` in the staged tree prints which oracles of the
+[suite](ASOT_CHALLENGE_SUITE.md) pass and which capability the others miss;
+`python3 arm64/challenge/compare.py "$STAGE"` compares one change on ordinary files with the same
+change in the model.
+
 **Agents** ([ADR-0033](adr/0033-arm64-governed-agents.md)) work on a document you give them and
 decide nothing. In **Agent grants** (launcher) type a name, pick a document and press **Give
 and start**: a scripted agent reads that document and proposes a field `riassunto` with its

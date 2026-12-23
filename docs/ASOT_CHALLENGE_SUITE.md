@@ -1,9 +1,40 @@
 # MBOS ASOT Challenge Suite — v0.3 specification — nine consolidated scenarios plus AI semantic import
 
-Status: proposed acceptance specification, not implemented test results.
+This is the acceptance specification. Some of its oracles run (next section); their results
+are in the [ROADMAP](ROADMAP.md).
 Purpose: demonstrate whether a common authoritative, revisioned model reduces
 cross-artifact inconsistency and manual reconciliation compared with credible
 non-ASOT workflows. Not a claim that alternatives cannot implement these capabilities.
+
+## Runnable oracles
+
+In the staged tree (`arm64/stage.sh`):
+
+```sh
+cargo test --locked -p mbos-model --test challenge -- --nocapture --test-threads=1
+python3 arm64/challenge/compare.py "$STAGE"     # from the repository: files against the model
+```
+
+The first prints a line for each oracle: PASS with the fixture and its SHA-256, or FAIL with
+the capability that is missing. The fixtures and their ground truth, written by hand, are
+in `arm64/mbos/model/challenge/`. They run on the engine that modeld links, on the host; the same
+paths on the running system are covered by `arm64/model-test.py`. A scenario passes only
+when all its oracles do: none does yet. The second carries out one change of one figure in
+five ways on real files and in the model, and counts steps, stale copies and figures lost
+by mistake; its method and its limits are at the head of the file.
+
+| Scenario | Runs | Missing |
+|---|---|---|
+| ASC-01 | one value, 80 live and 20 pinned documents, one record, invalid updates | other interfaces that must agree; units and dates |
+| ASC-02 | exact links and impact both ways, by relation, cycle, pins, baselines; 10,000 objects and 50,000 links | relation types with allowed ends |
+| ASC-03 | preview without mutation, two proposals on one snapshot, stale preview refused | field-level rules, thresholds, unknowns |
+| ASC-04 | nothing | evidence lifecycle, coverage, release gate |
+| ASC-05 | stale approvals and idempotent simulated effects (`model-test.py`, `agents`) | revalidation of evidence, field-level invalidation |
+| ASC-06 | baselines against the journal, edits and removals found, cut and rewritten journals against a head kept elsewhere | keeping that head, rendering to files |
+| ASC-07 | unauthorized attempts, competing edits | atomic change of several objects, operation identifiers, transfer of ownership |
+| ASC-08 | nothing | services and configuration as objects, observed state |
+| ASC-09 | the graph, impact and baselines on another installation, again, and work going on | authority does not travel; a second platform |
+| ASC-10 | nothing | reading documents, anchors, ontology proposals, live AI client |
 
 ## Common protocol
 
@@ -37,8 +68,8 @@ date/unit updates. Stress: 1000 documents.
 Oracle: 80 live values update, 20 pinned values remain; exactly one budget
 transaction; all interfaces agree; invalid updates rejected with no partial state.
 Comparator: independent spreadsheet/report/contract/planning files with realistic
-automation and integration. Readiness: live/pinned and common interfaces exist;
-semantic schemas and comparative scale test missing.
+automation and integration. Readiness: one interface, the model service, with integer fields checked by a type;
+other interfaces, units and dates missing.
 Requirements: R-002/003/004/005/006/007/009.
 
 ## ASC-02 — End-to-End Traceability
@@ -52,8 +83,8 @@ Oracle: exact node/edge sets and bounded paths against frozen ground truth;
 correct types and revisions, no dangling links, cycle-safe, explicit truncation
 on bounded searches; historical paths never silently mix current revisions.
 Comparator: PLM/ALM exports, manually reconciled trace matrices and scripts.
-Readiness: generic references/history/baseline/impact exist; typed graph and
-revision-aware bidirectional queries missing.
+Readiness: revision-aware links both ways, filtered by field name, and baselines exist;
+declared relation types missing.
 Requirements: R-001/003/004/005/009/013.
 
 ## ASC-03 — Predictive Impact Analysis
@@ -68,8 +99,8 @@ duplicates; no silent inference of physical effects; unknown/unmodeled impacts
 not labeled safe; journal/head/revisions unchanged; stale preview cannot
 authorize commit against changed snapshot.
 Comparator: manual impact review, trace matrix and spreadsheet simulation.
-Readiness: object-level live reverse impact exists; field-sensitive rules,
-hypothetical snapshot and commit binding missing.
+Readiness: live reverse impact, preview without mutation and approval bound to the
+exact candidate and journal head exist; field-sensitive rules missing.
 Requirements: R-005/008/014.
 
 ## ASC-04 — Coverage & Gap Analysis
@@ -83,8 +114,8 @@ Oracle: 90/100 valid initially, exactly 10 correctly classified gaps; no inflate
 counts; release blocked for uncovered mandatory requirements; historical baseline
 unchanged; authorized exemption distinct from pass.
 Comparator: requirements/test spreadsheets and ALM reports.
-Readiness: refs and baselines exist; required relationship schemas, evidence
-lifecycle and release gate missing.
+Readiness: links and baselines exist; evidence lifecycle, coverage and release
+gate missing.
 Requirements: R-002/005/009/013/015.
 
 ## ASC-05 — Continuous Impact & AI Governance
@@ -100,8 +131,8 @@ action, historic evidence untouched, unaffected branches not invalidated,
 idempotent reprocessing and durable/reconstructible pending work; simulated
 publication only after reapproval, no real external side effects in tests.
 Comparator: issue trackers, webhooks, CI, separate agent contexts and approval scripts.
-Readiness: journal/references/impact exist; field-level invalidation, durable
-workflow, evidence lifecycle and action gates missing.
+Readiness: journal, impact, durable proposals, refusal of stale approvals and
+idempotent simulated effects exist; evidence lifecycle and field-level invalidation missing.
 Requirements: R-004/005/006/007/010/014/016.
 
 ## ASC-06 — Time Machine & Recovery
@@ -117,8 +148,8 @@ to present; internal verification detects inconsistent records/projections;
 trusted external checkpoint detects truncation/rehash relative to checkpoint;
 verified recovery through selected checkpoint, no destructive overwrite.
 Comparator: Git tags, archived files, database snapshots, checksums and backups.
-Readiness: baseline/render/hash chain/replay/backup exist; external authenticated
-checkpoint and complete incident matrix missing.
+Readiness: named baselines, chained journal, replay, backup and restore exist;
+checkpoint kept outside, rendering to files and complete incident matrix missing.
 Requirements: R-003/004/006/007/009/011.
 
 ## ASC-07 — Authority & Transactional Integrity
@@ -134,8 +165,8 @@ no lost updates; either no order and budget 5000 or one approved order and
 budget 3800; never partial state or double spend; acknowledged commits recover.
 Distinguish process kill, VM abrupt stop and physical power-loss claims.
 Comparator: ACLs, independent services and transaction coordination scripts.
-Readiness: declared authority, optimistic concurrency and single writes exist;
-authenticated identities, atomic batches and business idempotency missing.
+Readiness: persons with passwords, per-object rights, approval by another person and
+optimistic concurrency exist; atomic batches and operation identifiers missing.
 Requirements: R-006/007/008/010.
 
 ## ASC-08 — Self-Modelling OS
@@ -158,7 +189,8 @@ kernel. Oracle: identities, history, links, authority, ontology, baseline output
 and journal head retained (or explicitly mapped with verifiable provenance);
 no lost records or source overwrite; identical semantic invariants.
 Comparator: file/database/ACL/history migration and application-specific links.
-Readiness: same-schema replay exists; portable interchange and kernel missing.
+Readiness: export and import of history, links, types and baselines with their origin
+exist; authority and a second platform missing.
 Requirements: R-001/003/004/009/010/012/017.
 
 ## ASC-10 — AI Semantic Document Import (Document-to-ASOT)
@@ -241,9 +273,9 @@ Comparator: manual reading, ontology/schema design, data entry, deduplication,
 link creation and document regeneration using reasonable existing extraction/AI
 tools. Measure full setup and review effort; do not compare AI to manual-only
 when a fair AI-assisted alternative exists.
-Readiness: basic template/ref/journal/render/API exist. Artifact store, versioned
-ontology registry, source anchors, semantic identity resolution, AI proposal
-contract, staging/review, atomic multi-object import and evaluation suite missing.
+Readiness: text and file content, links, journal and proposals by a scripted agent
+exist. Artifact store, versioned ontology registry, source anchors, semantic identity
+resolution, staged multi-object import by an agent and evaluation suite missing.
 Requirements: R-002/003/004/005/007/008/010/013/014/015/017/018/019.
 
 ## Release gates

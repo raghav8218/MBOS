@@ -1,0 +1,8 @@
+# Challenge Suite v0.3, ASC-01, and the comparator (arm64/challenge/compare.py). Synthetic.
+# One figure, 80 documents that follow it, 20 that keep the approved one, and 5 that hold
+# the same digits for another reason. The figure changes once.
+before 50000
+after 60000
+live 80
+pinned 20
+coincidence 5

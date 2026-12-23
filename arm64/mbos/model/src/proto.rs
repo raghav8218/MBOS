@@ -11,6 +11,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::baseline::{self, Difference, End, Kind, Part};
+use crate::bundle::{Past, Verdict};
 use crate::codec::{Reader, Writer};
 use crate::governance::Draft;
 use crate::store::{Field, Stamp, decode_pairs, encode_pairs};
@@ -272,6 +273,28 @@ pub enum Request {
         id: u64,
         number: u64,
     },
+    /// Makes the bundle (ADR-0032) of `chosen` and what they lead to, or of everything this
+    /// person may read; [`Request::ExportPart`] then gets it.
+    Export {
+        chosen: Vec<u64>,
+    },
+    ExportPart {
+        offset: u32,
+    },
+    /// A piece of a bundle to import, in order from offset 0. Held by the service, one for
+    /// each person; nothing is recorded yet.
+    ImportPart {
+        offset: u32,
+        data: Vec<u8>,
+    },
+    /// What importing it would do, after line `after`.
+    PlanImport {
+        after: u64,
+    },
+    /// Does exactly what the plan with `token` says: `Conflict` after any other change.
+    Import {
+        token: [u8; 32],
+    },
     /// Freezes everything the caller may read now, outside the trash, as a baseline named
     /// `name` (ADR-0029); `shared`: other persons see it too, each only what they may read.
     /// The reason comes from `Note`. Answered by `Baseline`.
@@ -364,6 +387,18 @@ pub struct RevInfo {
     pub len: u32,
     /// None: written before ADR-0022 ("time not recorded").
     pub stamp: Option<Stamp>,
+    /// Imported: what the bundle says about its making (ADR-0032).
+    pub past: Option<Past>,
+}
+
+/// One line of an import's plan.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlanItem {
+    /// Its place in the plan, from 1.
+    pub at: u64,
+    pub baseline: bool,
+    pub name: String,
+    pub verdict: Verdict,
 }
 
 /// Drops the oldest revisions until a history fits in one reply.
@@ -376,6 +411,8 @@ pub fn fit_history(v: &mut Vec<RevInfo>) {
             + h.stamp
                 .as_ref()
                 .map_or(0, |t| 8 + 1 + 4 + t.source.len() + 4 + t.reason.len())
+            + 1
+            + h.past.as_ref().map_or(0, Past::size)
     };
     let (mut n, mut bytes) = (0, 4 + 1 + 8 + 4);
     for h in v.iter().rev() {
@@ -403,6 +440,23 @@ pub struct BaselineInfo {
     /// When it was made (0: no clock) and why.
     pub time: u64,
     pub reason: String,
+    /// Imported: what the bundle says about its making (ADR-0032).
+    pub past: Option<Past>,
+}
+
+fn encode_past(p: &Option<Past>, w: &mut Writer) {
+    w.u8(p.is_some() as u8);
+    if let Some(p) = p {
+        p.encode(w);
+    }
+}
+
+fn decode_past(r: &mut Reader) -> Result<Option<Past>, Error> {
+    match r.u8()? {
+        0 => Ok(None),
+        1 => Past::decode(r).map(Some),
+        _ => Err(Error::Malformed),
+    }
 }
 
 /// An object as a baseline holds it.
@@ -540,6 +594,21 @@ pub enum Reply {
     Proposals {
         governed: bool,
         pending: Vec<Pending>,
+    },
+    /// The bundle is made: its size and seal.
+    Exported {
+        size: u32,
+        seal: [u8; 32],
+    },
+    /// Whose bundle it says it is, from when, its seal, and what importing it does.
+    /// `next`: ask again after this line (0: these are the last).
+    Plan {
+        token: [u8; 32],
+        by: String,
+        time: u64,
+        seal: [u8; 32],
+        items: Vec<PlanItem>,
+        next: u64,
     },
     /// The new baseline's identity.
     Baseline {
@@ -717,6 +786,17 @@ impl Request {
                 w.u8(52).u64(*id).u64(*number).bytes(digest)
             }
             Request::RefuseProposal { id, number } => w.u8(53).u64(*id).u64(*number),
+            Request::Export { chosen } => {
+                w.u8(54).u32(chosen.len() as u32);
+                for id in chosen {
+                    w.u64(*id);
+                }
+                &mut w
+            }
+            Request::ExportPart { offset } => w.u8(55).u32(*offset),
+            Request::ImportPart { offset, data } => w.u8(56).u32(*offset).bytes(data),
+            Request::PlanImport { after } => w.u8(57).u64(*after),
+            Request::Import { token } => w.u8(58).bytes(token),
             Request::CreateBaseline { name, shared } => w.u8(42).str(name).u8(*shared as u8),
             Request::Baselines => w.u8(43),
             Request::OpenBaseline { baseline, after } => w.u8(44).u64(*baseline).u64(*after),
@@ -910,6 +990,24 @@ impl Request {
             53 => Request::RefuseProposal {
                 id: r.u64()?,
                 number: r.u64()?,
+            },
+            54 => Request::Export {
+                chosen: {
+                    let n = r.u32()? as usize;
+                    if n > MAX_ENTRIES {
+                        return Err(Error::Malformed);
+                    }
+                    (0..n).map(|_| r.u64()).collect::<Result<_, _>>()?
+                },
+            },
+            55 => Request::ExportPart { offset: r.u32()? },
+            56 => Request::ImportPart {
+                offset: r.u32()?,
+                data: r.bytes(CHUNK)?.into(),
+            },
+            57 => Request::PlanImport { after: r.u64()? },
+            58 => Request::Import {
+                token: r.bytes(32)?.try_into().map_err(|_| Error::Malformed)?,
             },
             42 => Request::CreateBaseline {
                 name: r.str(MAX_NAME)?,
@@ -1147,6 +1245,29 @@ impl Reply {
                 encode_schema(&mut w, &v.schema);
                 encode_impact(&mut w, &v.impact);
             }
+            Reply::Exported { size, seal } => {
+                w.u8(34).u32(*size).bytes(seal);
+            }
+            Reply::Plan {
+                token,
+                by,
+                time,
+                seal,
+                items,
+                next,
+            } => {
+                w.u8(35)
+                    .bytes(token)
+                    .str(by)
+                    .u64(*time)
+                    .bytes(seal)
+                    .u64(*next)
+                    .u32(items.len() as u32);
+                for i in items {
+                    w.u64(i.at).u8(i.baseline as u8).str(&i.name);
+                    i.verdict.encode(&mut w);
+                }
+            }
             Reply::Waiting(v) => {
                 w.u8(33);
                 encode_pending(&mut w, v);
@@ -1226,6 +1347,7 @@ impl Reply {
                             w.u8(0);
                         }
                     }
+                    encode_past(&h.past, &mut w);
                 }
             }
             Reply::Committed { id, rev } => {
@@ -1323,6 +1445,7 @@ impl Reply {
                         .u32(b.objects)
                         .u64(b.time)
                         .str(&b.reason);
+                    encode_past(&b.past, &mut w);
                 }
             }
             Reply::BaselineObjects { objects, next } => {
@@ -1412,6 +1535,7 @@ impl Reply {
                             1 => Some(Stamp::decode(&mut r)?),
                             _ => return Err(Error::Malformed),
                         },
+                        past: decode_past(&mut r)?,
                     });
                 }
                 Reply::History { id, revisions }
@@ -1509,6 +1633,7 @@ impl Reply {
                         objects: r.u32()?,
                         time: r.u64()?,
                         reason: r.str(MAX_NAME)?,
+                        past: decode_past(&mut r)?,
                     });
                 }
                 Reply::Baselines(v)
@@ -1581,6 +1706,40 @@ impl Reply {
                 })
             }
             33 => Reply::Waiting(decode_pending(&mut r)?),
+            34 => Reply::Exported {
+                size: r.u32()?,
+                seal: r.bytes(32)?.try_into().map_err(|_| Error::Malformed)?,
+            },
+            35 => {
+                let token = r.bytes(32)?.try_into().map_err(|_| Error::Malformed)?;
+                let (by, time) = (r.str(MAX_NAME)?, r.u64()?);
+                let seal = r.bytes(32)?.try_into().map_err(|_| Error::Malformed)?;
+                let (next, n) = (r.u64()?, r.u32()? as usize);
+                if n > MAX_ENTRIES {
+                    return Err(Error::Malformed);
+                }
+                let mut items = Vec::with_capacity(n);
+                for _ in 0..n {
+                    items.push(PlanItem {
+                        at: r.u64()?,
+                        baseline: match r.u8()? {
+                            0 => false,
+                            1 => true,
+                            _ => return Err(Error::Malformed),
+                        },
+                        name: r.str(MAX_NAME)?,
+                        verdict: Verdict::decode(&mut r)?,
+                    });
+                }
+                Reply::Plan {
+                    token,
+                    by,
+                    time,
+                    seal,
+                    items,
+                    next,
+                }
+            }
             12 => {
                 let n = count(&mut r)?;
                 let mut edges = Vec::with_capacity(n);
@@ -2094,6 +2253,7 @@ mod tests {
                 restored_from: 0,
                 len: 0,
                 stamp: stamp.clone(),
+                past: None,
             })
             .collect();
         fit_history(&mut v);
@@ -2145,6 +2305,7 @@ mod tests {
                         restored_from: 0,
                         len: 9,
                         stamp: None,
+                        past: None,
                     },
                     RevInfo {
                         rev: 2,
@@ -2157,6 +2318,7 @@ mod tests {
                             source: "restore".into(),
                             reason: "agreed".into()
                         }),
+                        past: None,
                     }
                 ],
             },
@@ -2302,6 +2464,11 @@ mod semantic_wire_tests {
                 objects: 12,
                 time: 5,
                 reason: "firma".into(),
+                past: Some(Past {
+                    author: "Anna".into(),
+                    time: 9,
+                    ..Past::default()
+                }),
             }]),
             Reply::BaselineObjects {
                 objects: alloc::vec![BaselineObject {
@@ -2418,6 +2585,17 @@ mod semantic_wire_tests {
                 digest: [7; 32],
             },
             Request::RefuseProposal { id: 4, number: 9 },
+            Request::Export {
+                chosen: alloc::vec![3, 9],
+            },
+            Request::Export { chosen: Vec::new() },
+            Request::ExportPart { offset: 7 },
+            Request::ImportPart {
+                offset: 7,
+                data: alloc::vec![1, 2],
+            },
+            Request::PlanImport { after: 3 },
+            Request::Import { token: [5; 32] },
         ] {
             let b = req.encode(5);
             assert_eq!(Request::decode(&b[..b.len() - 1]), Err(Error::Malformed));
@@ -2449,6 +2627,37 @@ mod semantic_wire_tests {
                 pending: pending.clone(),
             },
             Reply::Waiting(pending),
+            Reply::Exported {
+                size: 9,
+                seal: [3; 32],
+            },
+            Reply::Plan {
+                token: [1; 32],
+                by: "Anna".into(),
+                time: 5,
+                seal: [2; 32],
+                items: [
+                    Verdict::Create,
+                    Verdict::Same,
+                    Verdict::Newer,
+                    Verdict::Update { from: 1, to: 4 },
+                    Verdict::Propose { from: 2 },
+                    Verdict::Waiting,
+                    Verdict::Conflict { after: 0 },
+                    Verdict::Refused(crate::bundle::Why::Depends),
+                    Verdict::Refused(crate::bundle::Why::Name),
+                ]
+                .into_iter()
+                .zip(1..)
+                .map(|(verdict, at)| PlanItem {
+                    at,
+                    baseline: at % 2 == 0,
+                    name: "X".into(),
+                    verdict,
+                })
+                .collect(),
+                next: 9,
+            },
             Reply::Review(largest_review()),
         ] {
             assert_eq!(Reply::decode(&rep.encode(6)), Ok((6, rep)));

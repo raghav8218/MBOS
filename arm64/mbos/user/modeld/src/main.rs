@@ -49,8 +49,8 @@ use mbos_model::governance::{Candidate, Content, Draft, Proposal};
 use mbos_model::journal::{self, Digest};
 use mbos_model::proto::{
     AsOfLink, BaselineInfo, BaselineObject, CHUNK, Control, Entry, LoginReply, LoginRequest,
-    MAX_ENTRIES, Pending, Reply, Request, RevInfo, Review, SessionNotice, Staged, difference_size,
-    fit, fit_history, object_size, page, part,
+    MAX_ENTRIES, Pending, PlanItem, Reply, Request, RevInfo, Review, SessionNotice, Staged,
+    difference_size, fit, fit_history, object_size, page, part,
 };
 use mbos_model::semantic::{Properties, Value};
 use mbos_model::store::{Change, Field, Record, Store};
@@ -189,10 +189,9 @@ struct Service {
     grants: BTreeMap<u32, Grants>,
     /// `(source, reason)` stamped on the records the request being handled commits.
     why: (alloc::string::String, alloc::string::String),
-    /// `(object, revision)` the request being handled committed: told to their readers, or,
-    /// for proposals and refusals, only to those who may change them.
-    changed: Vec<(u64, u64)>,
-    told: Operation,
+    /// `(object, revision)` the request being handled touched, and what a client must be
+    /// allowed on it to be told.
+    changed: Vec<(u64, u64, Operation)>,
     /// No login is checked before this monotonic time (ns; ADR-0027): set from the last
     /// failure, or from the start when the journal holds a run of failures. Wall clock
     /// times are never used, so a missing or jumping clock cannot lock anyone out.
@@ -203,6 +202,8 @@ struct Service {
     /// Wrong current passwords of each person since their last right one, and when the next
     /// is looked at (monotonic). In memory only: a restart forgets them.
     tries: BTreeMap<u32, (u32, u64)>,
+    /// The bundle each person is exporting or importing. In memory only.
+    bundles: BTreeMap<u32, Vec<u8>>,
 }
 
 impl Service {
@@ -218,10 +219,10 @@ impl Service {
             grants: BTreeMap::new(),
             why: ("system".into(), alloc::string::String::new()),
             changed: Vec::new(),
-            told: Operation::Read,
             login_after: 0,
             secret: [0; 32],
             tries: BTreeMap::new(),
+            bundles: BTreeMap::new(),
         };
         if vibe_rt::random::fill(&mut s.secret).is_err() {
             println!("modeld: no randomness for review tokens; refusing requests");
@@ -263,6 +264,7 @@ impl Service {
                 if r.records == 0 {
                     s.add_guide();
                 }
+                s.name_instance();
             }
             Err(c) => println!(
                 "modeld: journal damaged at byte {} ({:?}); refusing requests",
@@ -270,6 +272,22 @@ impl Service {
             ),
         }
         s
+    }
+
+    /// Gives this installation its random identity, once (ADR-0032).
+    fn name_instance(&mut self) {
+        let mut id = [0; 16];
+        if self.store.instance.is_some() || vibe_rt::random::fill(&mut id).is_err() {
+            return;
+        }
+        let done = self.commit(Record {
+            stamp: None,
+            principal: SYSTEM,
+            change: Change::Instance { id },
+        });
+        if done.is_err() {
+            println!("modeld: no identity for this installation: export is not available");
+        }
     }
 
     /// Commits the guide's documents into an empty journal.
@@ -561,6 +579,8 @@ impl Service {
     /// Stamps `rec` (ADR-0022: the wall clock now, `why`), then appends and applies it.
     fn commit(&mut self, mut rec: Record) -> Result<(u64, u64), Error> {
         // No clock (or a failing one): 0, "time not recorded"; a commit is never refused for it.
+        // The pieces of a bundle are not dated: the import that follows is.
+        let dated = !matches!(rec.change, Change::ImportPart { .. });
         let time = vibe_rt::time::wall_clock_ns().unwrap_or(0);
         let stamp = self.store.stamp(time, &self.why.0, &self.why.1);
         if stamp.anomaly {
@@ -569,7 +589,7 @@ impl Service {
                 time
             );
         }
-        rec.stamp = Some(stamp);
+        rec.stamp = dated.then_some(stamp);
         self.store.check(&rec)?;
         if let Change::ApprovedText { baseline, .. }
         | Change::Decide {
@@ -635,6 +655,7 @@ impl Service {
             | Request::Write { .. }
             | Request::PutBytes { .. }
             | Request::Propose { .. }
+            | Request::Import { .. }
                 if !import.is_empty() =>
             {
                 import
@@ -857,12 +878,154 @@ impl Service {
         self.record(s, change)
     }
 
+    /// Export and import (ADR-0032), for channels that may do all a person may.
+    fn transfer(&mut self, s: Who, req: Request) -> Result<Reply, Error> {
+        use mbos_model::bundle;
+        let p = s.session.principal;
+        if s.object.is_some() || !self.writer(s) {
+            return Err(Error::Denied);
+        }
+        // What a person who left was carrying does not stay.
+        let store = &self.store;
+        self.bundles
+            .retain(|q, _| *q == p || store.acl.accounts.get(q).is_some_and(|a| a.enabled));
+        match req {
+            Request::Export { chosen } => {
+                self.bundles.remove(&p);
+                let time = vibe_rt::time::wall_clock_ns().unwrap_or(0);
+                let readable = |id: u64| self.may(s, id, Operation::Read);
+                let bytes = bundle::export(&self.store, p, &chosen, time, &readable)?;
+                let reply = Reply::Exported {
+                    size: bytes.len() as u32,
+                    seal: bundle::seal(&bytes),
+                };
+                self.carry(p, bytes)?;
+                Ok(reply)
+            }
+            Request::ExportPart { offset } => {
+                let b = self.bundles.get(&p).ok_or(Error::NotFound)?;
+                let at = (offset as usize).min(b.len());
+                Ok(Reply::Bytes {
+                    rev: 0,
+                    total: b.len() as u32,
+                    data: b[at..b.len().min(at + CHUNK)].into(),
+                })
+            }
+            Request::ImportPart { offset, data } => {
+                if offset == 0 {
+                    self.carry(p, Vec::new())?;
+                }
+                let b = self.bundles.get_mut(&p).ok_or(Error::Malformed)?;
+                if offset as usize != b.len() || b.len() + data.len() > bundle::MAX_BUNDLE {
+                    self.bundles.remove(&p);
+                    return Err(Error::Malformed);
+                }
+                b.extend(data);
+                Ok(Reply::Staged {
+                    len: b.len() as u32,
+                })
+            }
+            Request::PlanImport { after } => {
+                let (b, seal, token) = self.carried(s)?;
+                let plan = bundle::plan(&self.store, p, &b)?;
+                let names = b.model.objects.values().map(|o| (false, &o.name));
+                let kept = b.model.baselines.values().map(|b| (true, &b.name));
+                let verdicts = plan.objects.iter().map(|(_, v)| *v);
+                let verdicts = verdicts.chain(plan.baselines.values().map(|(_, v)| *v));
+                let lines = names.chain(kept).zip(verdicts).zip(1..);
+                let (items, next) = page(
+                    lines
+                        .map(|(((baseline, name), verdict), at)| PlanItem {
+                            at,
+                            baseline,
+                            name: name.clone(),
+                            verdict,
+                        })
+                        .filter(|i| i.at > after),
+                    |i| i.at,
+                    |i| 8 + 1 + 4 + i.name.len() + 17,
+                );
+                Ok(Reply::Plan {
+                    token,
+                    by: b.by,
+                    time: b.time,
+                    seal,
+                    items,
+                    next,
+                })
+            }
+            Request::Import { token } => {
+                let (b, _, now) = self.carried(s)?;
+                if token != now {
+                    return Err(Error::Conflict);
+                }
+                // Refused before the first piece is written, not after the last.
+                let plan = bundle::plan(&self.store, p, &b)?;
+                let bytes = self.bundles.get(&p).ok_or(Error::NotFound)?;
+                let room = bytes.len() + (bytes.len() / bundle::MAX_PART + 2) * 1024;
+                if !plan.acts() {
+                    return Err(Error::Malformed);
+                }
+                if !journal_room(self.end + mbos_model::RESERVED, room) {
+                    return Err(Error::Exhausted);
+                }
+                let (records, size) = (bundle::records(p, bytes), bytes.len());
+                drop((b, plan));
+                for rec in records {
+                    self.commit(rec)?;
+                }
+                self.bundles.remove(&p);
+                // More would only fill the readers' queues.
+                for &(id, rev) in self.store.imported.iter().take(32) {
+                    // A proposal is told to who may decide on it or see it waiting.
+                    let who = if rev == 0 {
+                        Operation::Write
+                    } else {
+                        Operation::Read
+                    };
+                    self.changed.push((id, rev, who));
+                }
+                println!(
+                    "modeld: imported a bundle of {} bytes: {} objects changed",
+                    size,
+                    self.store.imported.len()
+                );
+                Ok(Reply::Done)
+            }
+            _ => Err(Error::Malformed),
+        }
+    }
+
+    /// Holds `bytes` for `p`, for at most a few persons at once.
+    fn carry(&mut self, p: u32, bytes: Vec<u8>) -> Result<(), Error> {
+        if !self.bundles.contains_key(&p) && self.bundles.len() >= MAX_BUNDLES {
+            return Err(Error::Exhausted);
+        }
+        self.bundles.insert(p, bytes);
+        Ok(())
+    }
+
+    /// The bundle this person sent, its seal, and the token of its import as things stand.
+    fn carried(&self, s: Who) -> Result<(mbos_model::bundle::Bundle, Digest, Digest), Error> {
+        let p = s.session.principal;
+        let bytes = self.bundles.get(&p).ok_or(Error::NotFound)?;
+        let seal = mbos_model::bundle::seal(bytes);
+        let mut covers = b"import".to_vec();
+        covers.extend(p.to_le_bytes());
+        covers.extend(s.session.generation.to_le_bytes());
+        covers.extend(seal);
+        Ok((
+            mbos_model::bundle::decode(bytes)?,
+            seal,
+            self.token(&covers),
+        ))
+    }
+
     /// What waits on `id` changed: a notice, with its unchanged revision, for those who may
     /// change it. Readers are not told that anything was proposed.
     fn tell_writers(&mut self, id: u64) {
         let rev = self.store.get(id).map_or(0, |o| o.revision());
-        self.told = Operation::Write;
-        self.changed.push((id, rev));
+        self.changed.push((id, rev, Operation::Write));
     }
 
     /// Commits `change` by `s` and says what became of it.
@@ -948,6 +1111,11 @@ impl Service {
                     },
                 )
             }
+            Request::Export { .. }
+            | Request::ExportPart { .. }
+            | Request::ImportPart { .. }
+            | Request::PlanImport { .. }
+            | Request::Import { .. } => self.transfer(s, req),
             Request::RefuseProposal { id, number } => {
                 // A decision is a write: never from a read-only channel (TA-6).
                 if s.object.is_some() || !self.may(s, id, Operation::Write) {
@@ -1419,7 +1587,10 @@ impl Service {
                         objects: objects.clone(),
                     },
                 })?;
-                self.changed = objects.iter().map(|(id, base)| (*id, base + 1)).collect();
+                self.changed = objects
+                    .iter()
+                    .map(|(id, base)| (*id, base + 1, Operation::Read))
+                    .collect();
                 Ok(Reply::Done)
             }
             Request::Backup { offset } => self.backup(s, offset),
@@ -1467,6 +1638,7 @@ impl Service {
                             restored_from: r.restored_from,
                             len: r.text.len() as u32,
                             stamp: r.stamp.clone(),
+                            past: r.past.as_deref().cloned(),
                         }
                     })
                     .collect();
@@ -1587,12 +1759,16 @@ impl Service {
                         .count() as u32,
                     time: b.stamp.as_ref().map_or(0, |t| t.time),
                     reason: b.stamp.as_ref().map_or("", |t| t.reason.as_str()).into(),
+                    past: b.past.as_deref().cloned(),
                 })
             })
             .collect();
         v.sort_by_key(|b| (b.time, b.id));
         // One reply: the newest are kept.
-        let size = |b: &BaselineInfo| 41 + b.name.len() + b.maker.len() + b.reason.len();
+        let size = |b: &BaselineInfo| {
+            let past = b.past.as_ref().map_or(0, |p| p.size());
+            42 + b.name.len() + b.maker.len() + b.reason.len() + past
+        };
         let (newest, _) = page(v.into_iter().rev(), |b| b.id, size);
         Ok(newest.into_iter().rev().collect())
     }
@@ -2117,6 +2293,7 @@ impl Service {
                     g.live = false;
                     g.generation += 1;
                 }
+                self.bundles.remove(&principal);
                 // Its channels are refused from now on (`live`) but keep their slots until
                 // closed: replies queued before the revocation stay charged to modeld until
                 // then, so dropping them here would let grant cycles pin modeld's budget.
@@ -2182,6 +2359,9 @@ fn send(c: &mut Conn, bytes: Vec<u8>, mut hs: Vec<Handle>) -> bool {
         Err(_) => false,
     }
 }
+
+/// Persons who may be exporting or importing at once (`MAX_BUNDLE` bytes each).
+const MAX_BUNDLES: usize = 2;
 
 /// Places kept for login channels.
 const LOGINS: usize = 2;
@@ -2463,13 +2643,12 @@ fn main() {
                     .sum();
                 let Conn { draft, note, .. } = &mut conns[i];
                 svc.changed.clear();
-                svc.told = Operation::Read;
                 let (seq, reply) = match Request::decode(&buf) {
                     // A client never sends handles; any it does are closed with `hs`.
                     Ok((seq, req)) if hs.is_empty() => {
                         match svc.handle(who, req, draft, note, staged, principal_staged) {
                             Ok(r @ Reply::Committed { id, rev }) => {
-                                svc.changed.push((id, rev));
+                                svc.changed.push((id, rev, Operation::Read));
                                 (seq, r)
                             }
                             Ok(r) => (seq, r),
@@ -2490,13 +2669,13 @@ fn main() {
                 if !send(&mut conns[i], reply.encode(seq), Vec::new()) {
                     closed.push(i);
                 }
-                for &(id, rev) in &svc.changed {
+                for &(id, rev, who) in &svc.changed {
                     let notice = Reply::Changed { id, rev }.encode(0);
                     for (j, c) in conns.iter().enumerate() {
                         // Best effort: a notice that does not fit is dropped (a reply is
                         // waiting for room, or the client is behind); never queued behind a
                         // pending reply.
-                        if j != i && c.pending.is_none() && svc.may(c.who, id, svc.told) {
+                        if j != i && c.pending.is_none() && svc.may(c.who, id, who) {
                             let _ = c.ch.write(&notice, &mut Vec::new());
                         }
                     }

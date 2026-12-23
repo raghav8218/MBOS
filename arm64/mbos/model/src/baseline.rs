@@ -16,6 +16,7 @@ use alloc::{collections::BTreeMap, rc::Rc, string::String, vec::Vec};
 use core::ops::Bound;
 
 use crate::{
+    bundle::Past,
     semantic::{Reference, Value},
     store::{Object, Revision, Stamp, Store},
 };
@@ -32,8 +33,8 @@ pub const MAX_RESTORE: usize = 256;
 pub struct Frozen {
     pub rev: u64,
     /// Its name then: an index into [`Object::names`].
-    name: usize,
-    collection: Rc<String>,
+    pub(crate) name: usize,
+    pub(crate) collection: Rc<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -44,6 +45,10 @@ pub struct Baseline {
     /// When, from where and why it was made.
     pub stamp: Option<Stamp>,
     pub objects: BTreeMap<u64, Frozen>,
+    /// The identity it had where it was imported from (0: made here).
+    pub origin: u64,
+    /// What the bundle says about its making.
+    pub past: Option<Rc<Past>>,
 }
 
 impl Baseline {
@@ -79,6 +84,8 @@ impl Baseline {
             shared,
             stamp,
             objects,
+            origin: 0,
+            past: None,
         }
     }
 }

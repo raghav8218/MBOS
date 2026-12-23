@@ -21,6 +21,7 @@
 //! * `baselines`…: named baselines (ADR-0029), see [`baselines`].
 //! * `proposals`…: whole-object proposals and hostile clients (ADR-0030), see [`proposals`].
 //! * `hardening`: residuals closed by ADR-0031, see [`hardening`].
+//! * `transfer-…`: export and import (ADR-0032), see [`transfer`].
 //! * `worker` (internal): one concurrent writer, the client channel as its only handle.
 
 #![no_std]
@@ -31,6 +32,7 @@ extern crate alloc;
 mod baselines;
 mod hardening;
 mod proposals;
+mod transfer;
 
 use alloc::format;
 use alloc::string::String;
@@ -2466,6 +2468,11 @@ fn main() -> i32 {
         "proposals-hammer" => proposals::hammer(&ctl),
         "proposals-verify" => proposals::verify(&mut t, &ctl),
         "hardening" => hardening::hardening(&mut t, &ctl),
+        "transfer-export" => transfer::export(&mut t, &ctl),
+        "transfer-import" => transfer::import(&mut t, &ctl),
+        "transfer-again" => transfer::import_again(&mut t, &ctl),
+        "transfer-hammer" => transfer::hammer(&ctl),
+        "transfer-verify" => transfer::verify(&mut t, &ctl),
         "baselines" => baselines::baselines(&mut t, &ctl),
         "baselines-again" => baselines::baselines_again(&mut t, &ctl),
         "baselines-hammer" => baselines::hammer(&ctl),

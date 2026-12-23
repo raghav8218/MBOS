@@ -13,6 +13,7 @@ extern crate alloc;
 
 pub mod acl;
 pub mod baseline;
+pub mod bundle;
 pub mod capability;
 pub mod codec;
 #[cfg(test)]

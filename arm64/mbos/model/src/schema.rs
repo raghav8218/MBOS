@@ -85,7 +85,12 @@ pub fn validate_instance(
         return Err(Error::Malformed);
     }
     let (_, rev) = semantic::resolve(store, binding)?;
-    let schema = rev.schema.as_ref().ok_or(Error::Malformed)?;
+    check_fields(rev.schema.as_ref().ok_or(Error::Malformed)?, properties)?;
+    semantic::validate(store, properties)
+}
+
+/// Whether `properties` are the fields of `schema`, whatever their links lead to.
+pub fn check_fields(schema: &Schema, properties: &Properties) -> Result<(), Error> {
     for (key, value) in properties {
         let rule = schema.get(key).ok_or(Error::Malformed)?;
         let kind = match value {
@@ -104,7 +109,7 @@ pub fn validate_instance(
     {
         return Err(Error::Malformed);
     }
-    semantic::validate(store, properties)
+    Ok(())
 }
 
 #[cfg(test)]

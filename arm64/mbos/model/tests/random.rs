@@ -4,7 +4,9 @@
 //! impact equals a brute-force search of the visible live graph, and search by a link never
 //! reveals an unreadable target; a baseline equals the prefix it was made at, for ever, and
 //! comparisons equal a comparison of the two prefixes and name nothing hidden. Run with `MBOS_RANDOM_CASES=N` for more cases.
+use mbos_model::SYSTEM;
 use mbos_model::baseline::{self, Side};
+use mbos_model::bundle;
 use mbos_model::graph::impact;
 use mbos_model::journal::{Digest, frame, replay, replay_at};
 use mbos_model::schema::{Kind, Rule, Schema};
@@ -586,6 +588,88 @@ fn an_approved_proposal_does_exactly_what_the_direct_change_would() {
         same > 100 && refused > 20 && kinds[..6].iter().all(|&k| k > 0),
         "generator too narrow: {same} {refused} {kinds:?}"
     );
+}
+
+/// A random model exported and imported elsewhere is the same model under other numbers:
+/// history, links, types, effects; again it does nothing; what is hidden is not in it.
+#[test]
+fn a_random_model_survives_the_journey() {
+    for seed in 1..=cases() {
+        let mut g = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+        let rec = |principal, change| Record {
+            stamp: None,
+            principal,
+            change,
+        };
+        let new = |n: u8| {
+            let mut s = Store::default();
+            s.apply(rec(SYSTEM, Change::Instance { id: [n; 16] }))
+                .unwrap();
+            s
+        };
+        let mut a = new(1);
+        for _ in 0..60 {
+            let c = if g.chance(25) {
+                fitting(&mut g, &a)
+            } else {
+                None
+            };
+            let c = c.unwrap_or_else(|| change(&mut g, &a));
+            let _ = a.apply(rec(2, c));
+        }
+        let all = g.chance(50);
+        let see = |id: u64| all || id % 5 != 1;
+        let bytes = bundle::export(&a, 2, &[], 0, &see).unwrap();
+        let b = bundle::decode(&bytes).unwrap();
+        assert!(b.model.objects.values().all(|o| see(o.origin.unwrap().id)));
+        assert_eq!(
+            b.model.objects.len(),
+            a.objects.keys().filter(|id| see(**id)).count()
+        );
+        let mut j = new(2);
+        let _ = j.apply(rec(
+            2,
+            Change::Create {
+                id: 1,
+                name: "First".into(),
+                text: "".into(),
+            },
+        ));
+        if b.model.objects.is_empty() {
+            continue;
+        }
+        for r in bundle::records(2, &bytes) {
+            j.apply(r).unwrap();
+        }
+        let here: BTreeMap<u64, u64> = j
+            .objects
+            .iter()
+            .filter_map(|(id, o)| Some((o.origin?.id, *id)))
+            .collect();
+        for (&old, &id) in &here {
+            let effects = |s: &Store, id: u64, see: &dyn Fn(u64) -> bool| {
+                let mut v: Vec<_> = impact(s, id, see)
+                    .unwrap()
+                    .iter()
+                    .map(|i| (i.id, i.distance))
+                    .collect();
+                v.sort();
+                v
+            };
+            let mut before = effects(&a, old, &see);
+            before.iter_mut().for_each(|i| i.0 = here[&i.0]);
+            before.sort();
+            assert_eq!(before, effects(&j, id, &|_| true), "seed {seed}");
+            let (x, y) = (&a.objects[&old], &j.objects[&id]);
+            assert_eq!((&x.name, x.trashed), (&y.name, y.trashed));
+            assert_eq!(x.revision(), y.revision());
+        }
+        let p = bundle::plan(&j, 2, &b).unwrap();
+        assert!(!p.acts(), "seed {seed}");
+        if all {
+            assert!(!bundle::plan(&a, 2, &b).unwrap().acts(), "seed {seed}");
+        }
+    }
 }
 
 fn cases() -> u64 {

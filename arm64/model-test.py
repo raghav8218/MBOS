@@ -85,8 +85,8 @@ check(text.count("init: started /bin/modeld") == 2, "first boot: init started th
 # anomaly). The check below is about a clock that moves forward, so leave a clear gap.
 time.sleep(2)
 text = phase("second")
-want = 2 * guide + 1 + 22 + 2 + 81
-check(f"modeld: ready, {want} records" in text, f"second boot: {want} records replayed (guide, 1 guide links record, 5 revisions, 5 attribute changes, 5 large-document revisions, 4 semantic graph records, 5 read-delegation records, H3 notification object: 1 create + 80 revisions)")
+want = 2 * guide + 1 + 1 + 22 + 2 + 81
+check(f"modeld: ready, {want} records" in text, f"second boot: {want} records replayed (guide, 1 guide links record, the installation's identity, 5 revisions, 5 attribute changes, 5 large-document revisions, 4 semantic graph records, 5 read-delegation records, H3 notification object: 1 create + 80 revisions)")
 check("guide documents" not in text, "second boot: the guide is not added again")
 check("clock anomaly" not in text, "second boot: no clock anomaly (the host clock moves forward)")
 
@@ -220,6 +220,27 @@ img = os.path.join(out, "hardening-disk.img")
 if os.path.exists(img):
     os.remove(img)
 phase("hardening")
+
+# Export and import (ADR-0032): the bundle made on one disk is carried by the host to a new
+# one; then power cuts while bundles of several MiB are imported.
+img = os.path.join(out, "transfer-source.img")
+if os.path.exists(img):
+    os.remove(img)
+phase("transfer-export")
+carried = {p: os.path.join(out, "carried." + p) for p in ["bundle", "facts"]}
+for p, path in carried.items():
+    check(xtask("disk", "--image", img, "get", f"/carried.{p}", path).returncode == 0, f"transfer: {p} read from the source disk")
+os.remove(img)
+img = os.path.join(out, "transfer-target.img")
+if os.path.exists(img):
+    os.remove(img)
+check(xtask("disk", "--image", img, "mkfs").returncode == 0, "transfer: a new installation's disk")
+for p, path in carried.items():
+    check(xtask("disk", "--image", img, "put", path, f"/carried.{p}").returncode == 0, f"transfer: {p} written to the new disk")
+phase("transfer-import")
+phase("transfer-again")
+cuts("transfer", "import", [1, 3])
+os.remove(img)
 
 if failures:
     print(f"MBOS MODEL ACCEPTANCE FAIL ({len(failures)})")

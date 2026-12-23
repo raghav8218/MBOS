@@ -36,16 +36,30 @@ pub fn impact(
     target: u64,
     readable: impl Fn(u64) -> bool,
 ) -> Result<Vec<Impact>, Error> {
-    impact_within(store, target, readable, MAX_IMPACT, MAX_IMPACT_WORK)
+    match walk(store, target, readable, MAX_IMPACT, MAX_IMPACT_WORK)? {
+        (v, true) => Ok(v),
+        (_, false) => Err(Error::Exhausted),
+    }
 }
 
-fn impact_within(
+/// As [`impact`] for a decision that must stay possible: at either limit the nearest found
+/// so far, and `false`: there are more. Never to be shown as the whole answer.
+pub fn nearest_impact(
+    store: &Store,
+    target: u64,
+    readable: impl Fn(u64) -> bool,
+) -> Result<(Vec<Impact>, bool), Error> {
+    walk(store, target, readable, MAX_IMPACT, MAX_IMPACT_WORK)
+}
+
+/// What follows `target`, nearest first, and whether that is all of it.
+fn walk(
     store: &Store,
     target: u64,
     readable: impl Fn(u64) -> bool,
     limit: usize,
     budget: usize,
-) -> Result<Vec<Impact>, Error> {
+) -> Result<(Vec<Impact>, bool), Error> {
     if !readable(target) {
         return Err(Error::Denied);
     }
@@ -67,7 +81,7 @@ fn impact_within(
             for value in object.latest().properties.values() {
                 work += 1;
                 if work > budget {
-                    return Err(Error::Exhausted);
+                    return Ok((result, false));
                 }
                 if let Value::Reference(r) = value
                     && r.revision == 0
@@ -81,14 +95,14 @@ fn impact_within(
         }
         for &id in &next {
             if result.len() == limit {
-                return Err(Error::Exhausted);
+                return Ok((result, false));
             }
             seen.insert(id);
             result.push(Impact { id, distance });
         }
         frontier = next;
     }
-    Ok(result)
+    Ok((result, true))
 }
 
 /// Inspect a reference on a specific source revision, authorizing both ends
@@ -244,29 +258,24 @@ mod tests {
             store.apply(edge(id, 1, &[(1, 0)])).unwrap();
         }
         assert_eq!(impact(&store, 1, |_| true), Err(Error::Exhausted));
+        // A decision still gets the nearest ones, and that they are not all.
+        let (v, all) = nearest_impact(&store, 1, |_| true).unwrap();
+        assert!(!all && v.len() == MAX_IMPACT, "{} {all}", v.len());
         assert_eq!(
             crate::trace::incoming(&store, Reference { id: 1, revision: 0 }, |_| true),
             Err(Error::Exhausted)
         );
         assert_eq!(
-            impact_within(&store, 1, |_| true, 399, usize::MAX)
-                .unwrap()
-                .len(),
-            399
+            walk(&store, 1, |_| true, 399, usize::MAX).map(|(v, all)| (v.len(), all)),
+            Ok((399, true))
         );
         assert_eq!(
-            impact_within(&store, 1, |_| true, 398, usize::MAX),
-            Err(Error::Exhausted)
+            walk(&store, 1, |_| true, 398, usize::MAX).map(|(v, all)| (v.len(), all)),
+            Ok((398, false))
         );
         // Every reference checked counts, even with nothing affected.
-        assert_eq!(
-            impact_within(&store, 2, |_| true, 10, 1000).unwrap(),
-            Vec::new()
-        );
-        assert_eq!(
-            impact_within(&store, 2, |_| true, 10, 100),
-            Err(Error::Exhausted)
-        );
+        assert_eq!(walk(&store, 2, |_| true, 10, 1000), Ok((Vec::new(), true)));
+        assert_eq!(walk(&store, 2, |_| true, 10, 100), Ok((Vec::new(), false)));
         let mut chain = Store::default();
         for id in 1..=200u64 {
             chain
@@ -282,10 +291,8 @@ mod tests {
         }
         // A long chain costs one scan per level: refused once the work budget is spent.
         assert_eq!(impact(&chain, 1, |_| true).unwrap().len(), 199);
-        assert_eq!(
-            impact_within(&chain, 1, |_| true, 256, 1000),
-            Err(Error::Exhausted)
-        );
+        let (v, all) = walk(&chain, 1, |_| true, 256, 1000).unwrap();
+        assert!(!all && v.iter().enumerate().all(|(i, x)| x.distance == i + 1));
     }
     #[test]
     fn replacing_edges_changes_impact_without_rewriting_history() {

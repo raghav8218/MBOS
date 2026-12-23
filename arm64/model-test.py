@@ -85,8 +85,8 @@ check(text.count("init: started /bin/modeld") == 2, "first boot: init started th
 # anomaly). The check below is about a clock that moves forward, so leave a clear gap.
 time.sleep(2)
 text = phase("second")
-want = 2 * guide + 1 + 22 + 5 + 81
-check(f"modeld: ready, {want} records" in text, f"second boot: {want} records replayed (guide, 1 guide links record, 5 revisions, 5 attribute changes, 5 large-document revisions, 4 semantic graph records, 3 governed records, 5 read-delegation records, H3 notification object: 1 create + 80 revisions)")
+want = 2 * guide + 1 + 22 + 2 + 81
+check(f"modeld: ready, {want} records" in text, f"second boot: {want} records replayed (guide, 1 guide links record, 5 revisions, 5 attribute changes, 5 large-document revisions, 4 semantic graph records, 5 read-delegation records, H3 notification object: 1 create + 80 revisions)")
 check("guide documents" not in text, "second boot: the guide is not added again")
 check("clock anomaly" not in text, "second boot: no clock anomaly (the host clock moves forward)")
 
@@ -181,25 +181,38 @@ check("logged in" not in text, "persons-again: no login happened")
 # Mandatory governance (ADR-0028) between those persons, across a reboot.
 phase("governance")
 phase("governance-again")
+# Whole-object proposals (ADR-0030): hostile clients, then power cuts while proposals of
+# several parts are being approved: a document never shows parts of two of them.
+phase("proposals")
+
+
+def cuts(name, what, at):
+    """Power cuts during `name`-hammer, each on its own copy of the persons' disk."""
+    global img
+    kept = img
+    for i, cut in enumerate(at):
+        img = os.path.join(out, f"{name}-cut.img")
+        shutil.copyfile(kept, img)
+        _, acked, killed = boot(f"{name}-hammer", f"{name}-cut-{i}", kill_after=cut)
+        check(killed and acked >= cut, f"{name} cut {i} after {what} {acked} was acknowledged")
+        check(xtask("disk", "--image", img, "fsck").returncode == 0, f"{name} cut {i}: volume consistent")
+        text, _, _ = boot(f"{name}-verify", f"{name}-verify-{i}")
+        mark = f"MBOS MODEL {name.upper()}-VERIFY PASS"
+        check(mark in text, f"{name} cut {i}: {mark}")
+        m = re.search(r"MBOS RECOVERED REVISION (\d+)", text)
+        rec = int(m.group(1)) if m else -1
+        # The guest runs ahead of the lines read here: more than `acked` may be complete.
+        check(rec >= acked, f"{name} cut {i}: {what} {rec} recovered, {acked} acknowledged")
+        os.remove(img)
+    img = kept
+
+
+cuts("proposals", "approval", [2, 5, 9])
 # Baselines (ADR-0029) between the same persons, across a reboot and power cuts: a baseline
 # is there whole or not at all.
 phase("baselines")
 phase("baselines-again")
-persons_img = img
-for i, cut in enumerate([2, 5]):
-    img = os.path.join(out, "baselines-cut.img")
-    shutil.copyfile(persons_img, img)
-    _, acked, killed = boot("baselines-hammer", f"baselines-cut-{i}", kill_after=cut)
-    check(killed and acked >= cut, f"baseline cut {i} after baseline {acked} was acknowledged")
-    check(xtask("disk", "--image", img, "fsck").returncode == 0, f"baseline cut {i}: volume consistent")
-    text, _, _ = boot("baselines-verify", f"baselines-verify-{i}")
-    check("MBOS MODEL BASELINES-VERIFY PASS" in text, f"baseline cut {i}: MBOS MODEL BASELINES-VERIFY PASS")
-    m = re.search(r"MBOS RECOVERED REVISION (\d+)", text)
-    rec = int(m.group(1)) if m else -1
-    # The guest runs ahead of the lines read here: more than `acked` may be complete.
-    check(rec >= acked, f"baseline cut {i}: {rec} baselines recovered, {acked} acknowledged")
-    os.remove(img)
-img = persons_img
+cuts("baselines", "baseline", [2, 5])
 
 if failures:
     print(f"MBOS MODEL ACCEPTANCE FAIL ({len(failures)})")

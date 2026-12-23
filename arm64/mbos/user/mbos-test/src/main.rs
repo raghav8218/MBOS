@@ -19,6 +19,7 @@
 //!   administrator's limits, login refusals and delay (ADR-0027).
 //! * `persons-again` (after a reboot on that disk): the same accounts, shares and delay.
 //! * `baselines`…: named baselines (ADR-0029), see [`baselines`].
+//! * `proposals`…: whole-object proposals and hostile clients (ADR-0030), see [`proposals`].
 //! * `worker` (internal): one concurrent writer, the client channel as its only handle.
 
 #![no_std]
@@ -27,6 +28,7 @@
 extern crate alloc;
 
 mod baselines;
+mod proposals;
 
 use alloc::format;
 use alloc::string::String;
@@ -57,8 +59,6 @@ const LATE: u32 = 7000;
 const THREAD: u32 = 8000;
 /// Bound by `read_delegation` with the backup grant Documents holds.
 const THREAD_BACKUP: u32 = 8100;
-/// Bound by `read_delegation` as a governance channel.
-const THREAD_GOVERNED: u32 = 8200;
 const NAME: &str = "Meeting notes";
 const THESIS: &str = "Thesis";
 
@@ -738,7 +738,6 @@ fn first(t: &mut T, ctl: &Control) {
     malformed(t, ctl.bind(USER, true).unwrap());
     // Real graph across native client channels, persisted before backup/restart.
     semantic_graph(t, ctl);
-    governance(t, ctl);
     read_delegation(t, ctl);
     // Last: a restore stops the service, so every channel above closes.
     backups(t, ctl);
@@ -953,100 +952,6 @@ fn ipc_isolation(t: &mut T, ctl: &Control, a: &mut Client, y: &mut Client, id: u
     t.check(
         doc(&mut regranted, nid, 0).is_some(),
         "a re-granted principal is served on a new channel",
-    );
-}
-
-fn governance(t: &mut T, ctl: &Control) {
-    let mut a = Client::from_handle(ctl.bind(USER, true).unwrap());
-    let mut proposer = Client::from_handle(ctl.bind_governance(3001, false).unwrap());
-    let mut approver = Client::from_handle(ctl.bind_governance(3002, true).unwrap());
-    let mut self_approver = Client::from_handle(ctl.bind_governance(3001, true).unwrap());
-    let Ok((id, 1)) = a.create("Governed note", "before") else {
-        t.check(false, "governed object created");
-        return;
-    };
-    let ask = |c: &mut Client, base| {
-        c.call(&Request::ProposeText {
-            id,
-            base,
-            text: "after".into(),
-            reason: "reviewed change".into(),
-        })
-    };
-    let Ok(Reply::Proposal {
-        proposal, digest, ..
-    }) = ask(&mut proposer, 1)
-    else {
-        t.check(false, "proposal prepared");
-        return;
-    };
-    t.check(
-        ask(&mut proposer, 0) == Err(Failure::Service(E::Conflict))
-            && matches!(
-                approver.call(&Request::ReviewProposal { proposal }),
-                Ok(Reply::Proposal { .. })
-            )
-            && denied(&proposer.call(&Request::Write {
-                id,
-                base: 1,
-                text: "bypass".into(),
-            }))
-            && denied(&self_approver.call(&Request::ApproveProposal { proposal, digest }))
-            && denied(&a.call(&Request::ApproveProposal { proposal, digest }))
-            && denied(&proposer.call(&Request::ApproveProposal { proposal, digest }))
-            && doc(&mut a, id, 0) == Some((1, "before".into())),
-        "proposal-only authority and independent approval",
-    );
-    t.check(
-        a.write(id, 1, "concurrent") == Ok(2)
-            && approver.call(&Request::ApproveProposal { proposal, digest })
-                == Err(Failure::Service(E::Conflict)),
-        "stale governed proposal rejected",
-    );
-    let Ok(Reply::Proposal {
-        proposal, digest, ..
-    }) = ask(&mut proposer, 2)
-    else {
-        t.check(false, "new proposal prepared");
-        return;
-    };
-    t.check(
-        matches!(
-            approver.call(&Request::ReviewProposal { proposal }),
-            Ok(Reply::Proposal {
-                principal: 3001,
-                ..
-            })
-        ) && approver.call(&Request::ApproveProposal {
-            proposal,
-            digest: [0; 32],
-        }) == Err(Failure::Service(E::Conflict))
-            && approver.call(&Request::ApproveProposal { proposal, digest })
-                == Ok(Reply::Committed { id, rev: 3 })
-            && approver.call(&Request::ApproveProposal { proposal, digest })
-                == Err(Failure::Service(E::NotFound)),
-        "exact candidate independently approved and consumed once",
-    );
-    t.check(
-        doc(&mut a, id, 0) == Some((3, "after".into())),
-        "approved text committed",
-    );
-    let mut backup = Client::from_handle(ctl.bind_backup(USER).unwrap());
-    t.check(
-        backup
-            .backup()
-            .ok()
-            .and_then(|b| journal::replay(&b).ok())
-            .is_some_and(|r| {
-                r.store.get(id).is_some_and(|o| {
-                    o.latest().principal == 3001
-                        && o.latest()
-                            .approval
-                            .as_ref()
-                            .is_some_and(|a| a.approver == 3002 && a.reason == "reviewed change")
-                })
-            }),
-        "approval and change share a single durable record",
     );
 }
 
@@ -1278,11 +1183,6 @@ fn read_delegation(t: &mut T, ctl: &Control) {
                 && denied(&restore(&mut c, SAVED, [0; 32]))
         }),
         "read-only: backup grant never handed on",
-    );
-    let mut governed = Client::from_handle(ctl.bind_governance(THREAD_GOVERNED, false).unwrap());
-    t.check(
-        refused(&governed.delegate_read()),
-        "governance channel cannot delegate read",
     );
     ctl.revoke(THREAD).unwrap();
     let end = Instant::now() + Duration::from_secs(5);
@@ -2305,17 +2205,6 @@ fn persons(t: &mut T, ctl: &Control) {
         "the diary, now a type, stays hidden from Carla",
     );
     drop(c);
-    // Governance channels are subject to the persons' permissions.
-    let mut g = Client::from_handle(ctl.bind_governance(BRUNO, false).unwrap());
-    t.check(
-        refused(&g.call(&Request::ProposeText {
-            id: x,
-            base: 4,
-            text: "proposed".into(),
-            reason: "test".into(),
-        })),
-        "a proposal on a document not shared is refused",
-    );
     // Whole-journal operations hand everyone's documents over: refused with two persons.
     let mut k = Client::from_handle(ctl.bind_backup(ANNA).unwrap());
     t.check(
@@ -2444,40 +2333,36 @@ fn persons_governance(t: &mut T, ctl: &Control) {
     );
     t.check(refused(&c.write(id, 1, "carla")), "a reader cannot propose");
     t.check(
-        denied(&a.call(&Request::Set {
-            id,
-            field: Field::Name("Altro".into()),
-        })) && denied(&a.call(&Request::Restore {
-            id,
-            base: 1,
-            rev: 1,
-        })),
-        "rename and restore are refused on a governed document",
+        a.proposals(id)
+            .is_ok_and(|(g, p)| g && p.len() == 2 && p[1].name == "Bruno"),
+        "an approver sees the two proposals and who made them",
     );
     t.check(
-        c.proposals(id)
-            .is_ok_and(|(g, p)| g && p.len() == 2 && p[1].name == "Bruno"),
-        "a reader sees the two proposals and who made them",
+        c.proposals(id) == Ok((true, Vec::new())),
+        "a reader sees that it requires approval, not who proposed what",
     );
-    t.check(refused(&a.review(n1)), "no one reviews their own proposal");
-    t.check(refused(&c.review(n2)), "a reader cannot review");
-    let Ok(r) = a.review(n2) else {
+    t.check(
+        refused(&a.review(id, n1)),
+        "no one reviews their own proposal",
+    );
+    t.check(refused(&c.review(id, n2)), "a reader cannot review");
+    let Ok(r) = a.review(id, n2) else {
         t.check(false, "Anna reviews Bruno's proposal");
         return;
     };
     t.check(
-        r.text == "bruno's text" && r.by == BRUNO && r.base == 1,
+        a.proposed_content(id, n2) == Ok(b"bruno's text".to_vec()) && r.by == BRUNO && r.base == 1,
         "Anna reviews Bruno's proposal",
     );
-    t.check(refused(&a.approve(n1, r.digest)), "no self-approval");
+    t.check(refused(&a.approve(id, n1, r.digest)), "no self-approval");
     let _ = b.create("Bruno notes", "");
     t.check(
-        a.approve(n2, r.digest) == Err(Failure::Service(E::Conflict)),
+        a.approve(id, n2, r.digest) == Err(Failure::Service(E::Conflict)),
         "an approval after another change is stale",
     );
-    let r = a.review(n2);
+    let r = a.review(id, n2);
     t.check(
-        r.is_ok_and(|r| a.approve(n2, r.digest).is_ok()),
+        r.is_ok_and(|r| a.approve(id, n2, r.digest).is_ok()),
         "approved after a new review",
     );
     t.check(
@@ -2493,24 +2378,26 @@ fn persons_governance(t: &mut T, ctl: &Control) {
         t.check(false, "Bruno proposes again");
         return;
     };
-    t.check(refused(&c.refuse(n3)), "a reader cannot refuse");
+    t.check(refused(&c.refuse(id, n3)), "a reader cannot refuse");
     // A read-only channel of an approver (what Thread gets) decides nothing (TA-6).
     let ro = a.delegate_read().map(Client::from_handle);
     t.check(
         ro.is_ok_and(|mut ro| {
-            refused(&ro.refuse(n3)) && refused(&ro.review(n3)) && refused(&ro.govern(id, false))
+            refused(&ro.refuse(id, n3))
+                && refused(&ro.review(id, n3))
+                && refused(&ro.govern(id, false))
         }),
         "an approver's read-only channel cannot refuse, review or govern",
     );
-    t.check(b.refuse(n3).is_ok(), "Bruno withdraws his proposal");
+    t.check(b.refuse(id, n3).is_ok(), "Bruno withdraws his proposal");
     let Err(Failure::Proposed(n4)) = a.govern(id, false) else {
         t.check(false, "ending approval is a proposal");
         return;
     };
     t.check(true, "ending approval is itself a proposal");
-    let r = b.review(n4);
+    let r = b.review(id, n4);
     t.check(
-        r.is_ok_and(|r| r.base == 0 && b.approve(n4, r.digest).is_ok()),
+        r.is_ok_and(|r| r.base == 0 && b.approve(id, n4, r.digest).is_ok()),
         "Bruno approves ending it",
     );
     t.check(a.write(id, 2, "free").is_ok(), "then Anna saves directly");
@@ -2536,10 +2423,10 @@ fn persons_governance_again(t: &mut T, ctl: &Control) {
         p.len() == 1 && p[0].by == BRUNO,
         "Bruno's proposal survived the reboot",
     );
-    let n = p[0].proposal;
-    let r = a.review(n);
+    let n = p[0].number;
+    let r = a.review(id, n);
     t.check(
-        r.is_ok_and(|r| a.approve(n, r.digest).is_ok()),
+        r.is_ok_and(|r| a.approve(id, n, r.digest).is_ok()),
         "Anna approves it after reboot",
     );
     t.check(
@@ -2572,6 +2459,9 @@ fn main() -> i32 {
         "persons-again" => persons_again(&mut t, &ctl),
         "governance" => persons_governance(&mut t, &ctl),
         "governance-again" => persons_governance_again(&mut t, &ctl),
+        "proposals" => proposals::proposals(&mut t, &ctl),
+        "proposals-hammer" => proposals::hammer(&ctl),
+        "proposals-verify" => proposals::verify(&mut t, &ctl),
         "baselines" => baselines::baselines(&mut t, &ctl),
         "baselines-again" => baselines::baselines_again(&mut t, &ctl),
         "baselines-hammer" => baselines::hammer(&ctl),

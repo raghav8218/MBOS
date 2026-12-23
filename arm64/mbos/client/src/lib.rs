@@ -70,16 +70,6 @@ impl Control {
         client.into_handle().duplicate(CLIENT_RIGHTS)
     }
 
-    /// Trusted control channel only. Neither role has direct write access.
-    pub fn bind_governance(&self, principal: u32, approve: bool) -> Result<Handle> {
-        let (client, server) = Channel::create()?;
-        self.0.write(
-            &Ctl::BindGovernance { principal, approve }.encode(),
-            &mut alloc::vec![server.into_handle()],
-        )?;
-        client.into_handle().duplicate(CLIENT_RIGHTS)
-    }
-
     pub fn revoke(&self, principal: u32) -> Result<()> {
         self.0
             .write(&Ctl::Revoke { principal }.encode(), &mut Vec::new())
@@ -166,20 +156,6 @@ pub enum Failure {
     /// Nothing was committed: the document requires approval (ADR-0028) and the change
     /// waits as this proposal for another person.
     Proposed(u64),
-}
-
-/// A pending proposal as its reviewer sees it ([`Client::review`]); `base` 0 proposes to
-/// stop requiring approval.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Review {
-    pub id: u64,
-    pub base: u64,
-    pub by: u32,
-    /// The beginning of the proposed text (the digest covers all of it).
-    pub text: String,
-    pub reason: String,
-    pub digest: [u8; 32],
-    pub impact: Vec<model::graph::Impact>,
 }
 
 /// A revision's whole text, read part by part ([`Client::read`]).
@@ -449,7 +425,6 @@ impl Client {
         let text = String::from(self.stage(text)?);
         match self.call(&Request::Write { id, base, text })? {
             Reply::Committed { rev, .. } => Ok(rev),
-            Reply::Proposed { proposal } => Err(Failure::Proposed(proposal)),
             _ => Err(Failure::Protocol),
         }
     }
@@ -466,21 +441,7 @@ impl Client {
         if data.len() > model::MAX_TEXT || name.len() > model::MAX_NAME {
             return Err(Failure::Service(model::Error::Malformed));
         }
-        let mut at = 0;
-        // Always at least one part, so an empty file replaces what an earlier request left.
-        loop {
-            let end = data.len().min(at + CHUNK);
-            match self.call(&Request::AppendBytes {
-                offset: at as u32,
-                data: data[at..end].into(),
-            })? {
-                Reply::Staged { len } if len as usize == end => at = end,
-                _ => return Err(Failure::Protocol),
-            }
-            if at == data.len() {
-                break;
-            }
-        }
+        self.stage_bytes(data)?;
         match self.call(&Request::PutBytes {
             id,
             base,
@@ -517,6 +478,28 @@ impl Client {
             out.extend_from_slice(&data);
             if out.len() >= total as usize || data.is_empty() {
                 return Ok((rev, out));
+            }
+        }
+    }
+
+    /// Appends `data` for the request that follows: always at least one part, so an empty
+    /// file replaces what an earlier request left.
+    fn stage_bytes(&mut self, data: &[u8]) -> core::result::Result<(), Failure> {
+        if data.len() > model::MAX_TEXT {
+            return Err(Failure::Service(model::Error::Malformed));
+        }
+        let mut at = 0;
+        loop {
+            let end = data.len().min(at + CHUNK);
+            match self.call(&Request::AppendBytes {
+                offset: at as u32,
+                data: data[at..end].into(),
+            })? {
+                Reply::Staged { len } if len as usize == end => at = end,
+                _ => return Err(Failure::Protocol),
+            }
+            if at == data.len() {
+                return Ok(());
             }
         }
     }
@@ -652,7 +635,6 @@ impl Client {
     pub fn govern(&mut self, id: u64, on: bool) -> core::result::Result<(), Failure> {
         match self.call(&Request::Govern { id, on })? {
             Reply::Committed { .. } => Ok(()),
-            Reply::Proposed { proposal } => Err(Failure::Proposed(proposal)),
             _ => Err(Failure::Protocol),
         }
     }
@@ -668,46 +650,95 @@ impl Client {
         }
     }
 
-    /// Another approver's view of `proposal`, with the digest [`Client::approve`] needs.
-    pub fn review(&mut self, proposal: u64) -> core::result::Result<Review, Failure> {
-        match self.call(&Request::ReviewProposal { proposal })? {
-            Reply::Proposal {
-                id,
-                base,
-                principal,
-                text,
-                reason,
-                digest,
-                impact,
-                ..
-            } => Ok(Review {
-                id,
-                base,
-                by: principal,
-                text,
-                reason,
-                digest,
-                impact,
-            }),
+    /// Every pending proposal on a document this person may change, their own included.
+    pub fn waiting(&mut self) -> core::result::Result<Vec<model::proto::Pending>, Failure> {
+        match self.call(&Request::Waiting)? {
+            Reply::Waiting(v) => Ok(v),
             _ => Err(Failure::Protocol),
         }
     }
 
-    /// Approves `proposal` as reviewed (`digest`): stale after any other change (`Conflict`).
+    /// Proposes one change of any parts of `id`, which requires approval, on revision `base`:
+    /// always `Err(Failure::Proposed(number))` when it is recorded (ADR-0030).
+    pub fn propose(
+        &mut self,
+        id: u64,
+        base: u64,
+        mut draft: model::governance::Draft,
+    ) -> core::result::Result<core::convert::Infallible, Failure> {
+        use model::governance::Content;
+        use model::proto::Staged;
+        let (content, bytes) = match draft.content.take() {
+            None => (Staged::None, Vec::new()),
+            Some(Content::Text(t)) => (Staged::Text, t.into_bytes()),
+            Some(Content::Bytes(b)) => (Staged::File, b),
+        };
+        if content != Staged::None {
+            self.stage_bytes(&bytes)?;
+        }
+        self.call(&Request::Propose {
+            id,
+            base,
+            draft,
+            content,
+        })?;
+        Err(Failure::Protocol)
+    }
+
+    /// Everything proposal `number` of `id` changes, for another approver, with the digest
+    /// [`Client::approve`] needs.
+    pub fn review(
+        &mut self,
+        id: u64,
+        number: u64,
+    ) -> core::result::Result<model::proto::Review, Failure> {
+        match self.call(&Request::ReviewProposal { id, number })? {
+            Reply::Review(r) => Ok(r),
+            _ => Err(Failure::Protocol),
+        }
+    }
+
+    /// The whole content the document would have: its text, or a file's bytes.
+    pub fn proposed_content(
+        &mut self,
+        id: u64,
+        number: u64,
+    ) -> core::result::Result<Vec<u8>, Failure> {
+        let mut out = Vec::new();
+        loop {
+            let offset = out.len() as u32;
+            match self.call(&Request::ProposedContent { id, number, offset })? {
+                Reply::Bytes { total, data, .. } => {
+                    out.extend_from_slice(&data);
+                    if out.len() >= total as usize {
+                        return Ok(out);
+                    }
+                    if data.is_empty() {
+                        return Err(Failure::Protocol);
+                    }
+                }
+                _ => return Err(Failure::Protocol),
+            }
+        }
+    }
+
+    /// Approves proposal `number` of `id` exactly as reviewed (`digest`): `Conflict` after
+    /// any other change.
     pub fn approve(
         &mut self,
-        proposal: u64,
+        id: u64,
+        number: u64,
         digest: [u8; 32],
     ) -> core::result::Result<(), Failure> {
-        match self.call(&Request::ApproveProposal { proposal, digest })? {
+        match self.call(&Request::ApproveProposal { id, number, digest })? {
             Reply::Committed { .. } => Ok(()),
             _ => Err(Failure::Protocol),
         }
     }
 
-    /// Refuses `proposal` (an approver), or withdraws it (its proposer).
-    pub fn refuse(&mut self, proposal: u64) -> core::result::Result<(), Failure> {
-        match self.call(&Request::RefuseProposal { proposal })? {
+    /// Refuses proposal `number` of `id` (an approver), or withdraws it (its proposer).
+    pub fn refuse(&mut self, id: u64, number: u64) -> core::result::Result<(), Failure> {
+        match self.call(&Request::RefuseProposal { id, number })? {
             Reply::Done => Ok(()),
             _ => Err(Failure::Protocol),
         }
@@ -851,6 +882,10 @@ impl Client {
             match Reply::decode(&buf) {
                 Ok((0, Reply::Changed { id, rev })) => self.changes.push((id, rev)),
                 Ok((s, Reply::Failed(e))) if s == seq => return Err(Failure::Service(e)),
+                // Whatever was asked, the answer can be that it waits for approval.
+                Ok((s, Reply::Proposed { proposal })) if s == seq => {
+                    return Err(Failure::Proposed(proposal));
+                }
                 Ok((s, r)) if s == seq => return Ok((r, hs)),
                 Ok(_) => {} // a reply to an earlier request that timed out
                 Err(_) => return Err(Failure::Protocol),

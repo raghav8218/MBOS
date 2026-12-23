@@ -16,6 +16,7 @@
 use alloc::vec::Vec;
 
 use vibe_crypto::hash::{Hash, Sha256};
+use vibe_crypto::mac::HmacSha256;
 
 use crate::store::{Record, Store};
 use crate::{Error, MAX_NAME, MAX_TEXT};
@@ -31,6 +32,15 @@ fn header_check(prev: &Digest, len: u32) -> [u8; 4] {
     h.update(&len.to_le_bytes());
     let d = h.finalize();
     [d[0], d[1], d[2], d[3]]
+}
+
+/// `bytes` at `head`, keyed with the service's `secret`: something a client may hold and
+/// give back, but not compare with its own guesses at what is behind it.
+pub fn token(secret: &[u8; 32], head: &Digest, bytes: &[u8]) -> Digest {
+    let mut mac = HmacSha256::new(secret);
+    mac.update(head);
+    mac.update(bytes);
+    mac.finalize().into_bytes()
 }
 
 pub fn digest(prev: &Digest, body: &[u8]) -> Digest {
@@ -196,6 +206,16 @@ mod tests {
             ends.push(out.len());
         }
         (out, ends)
+    }
+
+    #[test]
+    fn a_token_is_nobodys_plain_digest() {
+        let head = [7; 32];
+        let t = token(&[1; 32], &head, b"candidate");
+        assert_ne!(t, digest(&head, b"candidate"));
+        assert_ne!(t, token(&[2; 32], &head, b"candidate"));
+        assert_ne!(t, token(&[1; 32], &[8; 32], b"candidate"));
+        assert_eq!(t, token(&[1; 32], &head, b"candidate"));
     }
 
     #[test]

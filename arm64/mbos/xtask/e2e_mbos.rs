@@ -445,9 +445,9 @@ fn persons(s: &mut Session, r: &mut Report, out: &Path) -> Result<(), String> {
     governed(s, r, out)
 }
 
-/// Mandatory governance (ADR-0028), continuing `persons` (Bruno logged in): Tester makes
-/// "Contratto", lets Bruno edit it and requires approval; Bruno's save becomes a proposal;
-/// Tester reviews and approves it.
+/// Mandatory governance (ADR-0028, ADR-0030), continuing `persons` (Bruno logged in):
+/// Tester makes "Contratto", lets Bruno edit it and requires approval; Bruno's text, field
+/// and new name become one proposal; Tester reads the whole of it in Approvals and approves.
 fn governed(s: &mut Session, r: &mut Report, out: &Path) -> Result<(), String> {
     let mark = s.position();
     sign_in(s, false)?;
@@ -495,25 +495,46 @@ fn governed(s: &mut Session, r: &mut Report, out: &Path) -> Result<(), String> {
     s.chord(&["ctrl", "s"])?;
     wait(s, r, "as proposal 1");
     evidence(s, r, "mbos-33-proposed", out)?;
-    // Tester reviews and approves it.
+    // A field and the name too: they join the same proposal (ADR-0030).
+    focus(s, &docs.id)?;
+    let c = find(s, &docs.id)?.content;
+    retype(s, c.x + FIELD.0, c.y + FIELD.1, "costo")?;
+    retype(s, c.x + VALUE.0, c.y + VALUE.1, "12000 euro")?;
+    click(s, c.x + SET.0, c.y + SET.1)?;
+    wait(s, r, "objects: change of object 11 proposed as proposal 2");
+    s.chord(&["f2"])?;
+    s.chord(&["ctrl", "a"])?;
+    s.type_text("Contratto firmato")?;
+    s.chord(&["ret"])?;
+    wait(s, r, "objects: change of object 11 proposed as proposal 3");
+    evidence(s, r, "mbos-33b-proposed-fields", out)?;
+    // Tester reads all of it in Approvals and approves it as one.
     let mark = s.position();
     sign_in(s, false)?;
     s.rewind(mark);
+    launch(s, "appr")?;
+    wait(s, r, "review: 1 waiting");
+    new_window(s, "Approvals", &[])?;
+    // Nothing is chosen for the person: the key that approves does nothing yet.
+    s.chord(&["ctrl", "ret"])?;
+    s.chord(&["down"])?;
+    wait(s, r, "review: proposal 3 of object 11 by Bruno: 3 parts");
+    sleep(500);
+    evidence(s, r, "mbos-34-review", out)?;
+    s.chord(&["ctrl", "ret"])?;
+    wait(s, r, "review: proposal 3 of object 11 approved");
+    wait(s, r, "review: 0 waiting");
+    evidence(s, r, "mbos-35-approved", out)?;
+    s.chord(&["alt", "f4"])?;
+    sleep(800);
     launch(s, "docu")?;
     wait(s, r, "objects: window shown");
     new_window(s, "Documents", &[])?;
     s.chord(&["ctrl", "f"])?;
-    s.type_text("Contratto")?;
-    wait(s, r, "objects: search \"Contratto\": 1 matches");
-    s.chord(&["ctrl", "p"])?;
-    sleep(1200);
-    s.chord(&["ret"])?;
-    wait(s, r, "objects: reviewing proposal 1 by Bruno");
-    evidence(s, r, "mbos-34-review", out)?;
-    s.chord(&["ret"])?;
-    wait(s, r, "objects: proposal 1 approved");
-    wait(s, r, "revision 2 of 2");
-    evidence(s, r, "mbos-35-approved", out)?;
+    s.type_text("costo:12000")?;
+    wait(s, r, "objects: search \"costo:12000\": 1 matches");
+    wait(s, r, "objects: 1 documents: Contratto firmato (rev 2)");
+    evidence(s, r, "mbos-36-applied", out)?;
     baselines::baselines(s, r, out)
 }
 

@@ -10,3 +10,4 @@ bench = false
 
 [dependencies]
 vibe-crypto = { workspace = true }
+vibe-text = { workspace = true }

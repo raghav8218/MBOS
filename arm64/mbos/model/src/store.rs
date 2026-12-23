@@ -13,7 +13,7 @@ use alloc::vec::Vec;
 use crate::acl::{self, Account, Acl};
 use crate::baseline::{self, Baseline};
 use crate::codec::{Reader, Writer};
-use crate::governance::{self, Governance};
+use crate::governance::{self, Candidate, Content, Draft, Governance};
 use crate::{
     Error, MAX_NAME, MAX_TEXT, SYSTEM,
     schema::{self, Schema},
@@ -176,8 +176,8 @@ pub enum Change {
         id: u64,
         on: bool,
     },
-    /// A change of governed `id` waiting for approval: the text of the revision after `base`,
-    /// or (`base` 0, empty text) the end of governance.
+    /// As [`Change::ProposeObject`], for a new text or (`base` 0, empty text) the end of
+    /// governance. Written before ADR-0030; still replayed.
     Propose {
         id: u64,
         base: u64,
@@ -199,12 +199,101 @@ pub enum Change {
         shared: bool,
         objects: Vec<(u64, u64)>,
     },
+    /// A change of any part of governed `id` waiting for approval (ADR-0030), on revision
+    /// `base` (0 for the end of governance). It replaces the same person's pending edit of
+    /// the object.
+    ProposeObject {
+        id: u64,
+        base: u64,
+        candidate: Candidate,
+        reason: String,
+        /// An edit is added to the same person's pending one made on the same revision
+        /// ([`Draft::then`]), instead of taking its place; only what it adds is recorded.
+        /// A restore and an edit do not mix: `Conflict` until the first is withdrawn.
+        joins: bool,
+    },
     /// Each `(object, base)` gets a new revision repeating the one `baseline` froze (and
     /// leaves the trash): all of them, or none.
     RestoreBaseline {
         baseline: u64,
         objects: Vec<(u64, u64)>,
     },
+}
+
+impl Change {
+    /// The object, base revision and candidate a proposal to make this change carries, or
+    /// `None` for a change that is not one of an existing object's parts. An attribute is
+    /// proposed on the `current` revision.
+    pub fn into_candidate(self, current: u64) -> Option<(u64, u64, Candidate)> {
+        let d = Draft::default();
+        let (id, base, draft) = match self {
+            Change::Revise {
+                id,
+                base,
+                text,
+                restored_from: 0,
+            } => {
+                let content = Some(Content::Text(text));
+                (id, base, Draft { content, ..d })
+            }
+            Change::Revise {
+                id,
+                base,
+                restored_from: rev,
+                ..
+            } => return Some((id, base, Candidate::Restore { rev, baseline: 0 })),
+            Change::Bytes { id, base, data, .. } if base != 0 => {
+                let content = Some(Content::Bytes(data));
+                (id, base, Draft { content, ..d })
+            }
+            Change::Properties {
+                id,
+                base,
+                properties,
+            } => {
+                let properties = Some(properties);
+                (id, base, Draft { properties, ..d })
+            }
+            Change::DefineSchema { id, base, schema } => {
+                let schema = Some(schema);
+                (id, base, Draft { schema, ..d })
+            }
+            Change::BindSchema {
+                id,
+                base,
+                binding,
+                properties,
+            } => (
+                id,
+                base,
+                Draft {
+                    binding: Some(binding),
+                    properties: Some(properties),
+                    ..d
+                },
+            ),
+            Change::Set { id, field } => {
+                let (mut name, mut collection, mut trashed) = (None, None, None);
+                match field {
+                    Field::Name(n) => name = Some(n),
+                    Field::Collection(c) => collection = Some(c),
+                    Field::Trashed(t) => trashed = Some(t),
+                }
+                (
+                    id,
+                    current,
+                    Draft {
+                        name,
+                        collection,
+                        trashed,
+                        ..d
+                    },
+                )
+            }
+            _ => return None,
+        };
+        Some((id, base, Candidate::Edit(draft)))
+    }
 }
 
 /// An object attribute other than its text.
@@ -269,6 +358,7 @@ const PROPOSE: u8 = 18;
 const DECIDE: u8 = 19;
 const BASELINE: u8 = 20;
 const RESTORE_BASELINE: u8 = 21;
+const PROPOSE_OBJECT: u8 = 22;
 
 /// `(object, number)` pairs, as baselines and their restores carry them.
 pub(crate) fn encode_pairs(pairs: &[(u64, u64)], w: &mut Writer) {
@@ -287,6 +377,17 @@ pub(crate) fn decode_pairs(r: &mut Reader, max: usize) -> Result<Vec<(u64, u64)>
 }
 
 impl Record {
+    /// How much of the journal and of the memory budget this record must leave free
+    /// ([`crate::RESERVED`]): nothing for sessions and administration, which use it.
+    pub fn leaves_free(&self) -> u64 {
+        let kept = self.principal == SYSTEM
+            || matches!(
+                self.change,
+                Change::Disable { .. } | Change::Password { .. } | Change::Unshare { .. }
+            );
+        if kept { 0 } else { crate::RESERVED }
+    }
+
     pub fn encode(&self) -> Vec<u8> {
         let mut w = Writer::default();
         w.u32(self.principal);
@@ -419,6 +520,21 @@ impl Record {
                 encode_pairs(objects, &mut w);
                 &mut w
             }
+            Change::ProposeObject {
+                id,
+                base,
+                candidate,
+                reason,
+                joins,
+            } => {
+                w.u8(PROPOSE_OBJECT)
+                    .u64(*id)
+                    .u64(*base)
+                    .str(reason)
+                    .u8(*joins as u8);
+                candidate.encode(&mut w);
+                &mut w
+            }
             Change::RestoreBaseline { baseline, objects } => {
                 w.u8(RESTORE_BASELINE).u64(*baseline);
                 encode_pairs(objects, &mut w);
@@ -546,6 +662,13 @@ impl Record {
                 name: r.str(MAX_NAME)?,
                 shared: flag(r.u8()?)?,
                 objects: decode_pairs(&mut r, baseline::MAX_OBJECTS)?,
+            },
+            PROPOSE_OBJECT => Change::ProposeObject {
+                id: r.u64()?,
+                base: r.u64()?,
+                reason: r.str(MAX_NAME)?,
+                joins: flag(r.u8()?)?,
+                candidate: Candidate::decode(&mut r)?,
             },
             RESTORE_BASELINE => Change::RestoreBaseline {
                 baseline: r.u64()?,
@@ -894,24 +1017,14 @@ impl Store {
                 if *base != o.revision() {
                     return Err(Error::Conflict);
                 }
-                if o.latest().schema.is_some() {
-                    return Err(Error::Malformed);
-                }
-                if let Some(binding) = o.latest().binding {
-                    schema::validate_instance(self, binding, properties)?;
-                } else {
-                    semantic::validate(self, properties)?;
-                }
+                self.check_fields(o, properties)?;
             }
             Change::DefineSchema { id, base, schema } => {
                 let o = self.get(*id).ok_or(Error::NotFound)?;
                 if *base != o.revision() {
                     return Err(Error::Conflict);
                 }
-                if o.latest().binding.is_some() || !o.latest().properties.is_empty() {
-                    return Err(Error::Malformed);
-                }
-                schema::check(schema)?;
+                check_definition(o, schema)?;
             }
             Change::BindSchema {
                 id,
@@ -923,13 +1036,7 @@ impl Store {
                 if *base != o.revision() {
                     return Err(Error::Conflict);
                 }
-                if o.latest().schema.is_some()
-                    || binding.id == *id
-                    || o.latest().binding.is_some_and(|old| old.id != binding.id)
-                {
-                    return Err(Error::Malformed);
-                }
-                schema::validate_instance(self, *binding, properties)?;
+                self.check_type(o, *id, *binding, properties)?;
             }
             Change::Set { id, field } => {
                 self.get(*id).ok_or(Error::NotFound)?;
@@ -961,9 +1068,10 @@ impl Store {
                     return Err(Error::Malformed);
                 }
             }
-            Change::Govern { .. } | Change::Propose { .. } | Change::Decide { .. } => {
-                self.check_governance(rec.principal, &rec.change)?
-            }
+            Change::Govern { .. }
+            | Change::Propose { .. }
+            | Change::ProposeObject { .. }
+            | Change::Decide { .. } => self.check_governance(rec.principal, &rec.change)?,
             Change::Baseline { .. } | Change::RestoreBaseline { .. } => {
                 self.check_baseline(rec.principal, &rec.change)?
             }
@@ -973,7 +1081,7 @@ impl Store {
         if self
             .projected_bytes
             .checked_add(cost)
-            .is_none_or(|n| n > MAX_PROJECTED_BYTES)
+            .is_none_or(|n| n > MAX_PROJECTED_BYTES - rec.leaves_free() as usize)
         {
             return Err(Error::Exhausted);
         }
@@ -1046,6 +1154,126 @@ impl Store {
             _ => unreachable!("object changes are checked by check_change"),
         };
         if ok { Ok(()) } else { Err(Error::Malformed) }
+    }
+
+    /// Whether `o` may have `properties`, under the type it has.
+    fn check_fields(&self, o: &Object, properties: &Properties) -> Result<(), Error> {
+        match (&o.latest().schema, o.latest().binding) {
+            (Some(_), _) => Err(Error::Malformed),
+            (None, Some(binding)) => schema::validate_instance(self, binding, properties),
+            (None, None) => semantic::validate(self, properties),
+        }
+    }
+
+    /// Whether `o` (object `id`) may get type revision `binding` with `properties`.
+    fn check_type(
+        &self,
+        o: &Object,
+        id: u64,
+        binding: Reference,
+        properties: &Properties,
+    ) -> Result<(), Error> {
+        let now = o.latest();
+        if now.schema.is_some()
+            || binding.id == id
+            || now.binding.is_some_and(|old| old.id != binding.id)
+        {
+            return Err(Error::Malformed);
+        }
+        schema::validate_instance(self, binding, properties)
+    }
+
+    /// Whether `candidate` may follow the current revision of `id`: the rules of the direct
+    /// changes, for all its parts together.
+    pub fn check_candidate(&self, id: u64, candidate: &Candidate) -> Result<(), Error> {
+        let o = self.get(id).ok_or(Error::NotFound)?;
+        let d = match candidate {
+            Candidate::End => return Ok(()),
+            Candidate::Restore { rev, .. } => {
+                let source = o.at(*rev).ok_or(Error::NotFound)?;
+                return if o.can_repeat(source) {
+                    Ok(())
+                } else {
+                    Err(Error::Malformed)
+                };
+            }
+            Candidate::Edit(d) => d,
+        };
+        let file = matches!(d.content, Some(Content::Bytes(_)));
+        if *d == Draft::default()
+            || candidate.size() > governance::MAX_DRAFT + 1
+            || (file && (o.latest().schema.is_some() || d.schema.is_some()))
+            || d.name.as_deref().is_some_and(|n| !valid_name(n))
+            || d.collection
+                .as_deref()
+                .is_some_and(|c| !c.is_empty() && !valid_name(c))
+        {
+            return Err(Error::Malformed);
+        }
+        if let Some(schema) = &d.schema {
+            if d.properties.is_some() || d.binding.is_some() {
+                return Err(Error::Malformed);
+            }
+            check_definition(o, schema)?;
+        }
+        let properties = d.properties.as_ref().unwrap_or(&o.latest().properties);
+        match d.binding {
+            Some(b) => self.check_type(o, id, b, properties),
+            None if d.properties.is_some() => self.check_fields(o, properties),
+            None => Ok(()),
+        }
+    }
+
+    /// The object `candidate` would make of `id`, holding only the new revision (made by
+    /// `by`): what a review shows and an approval applies.
+    pub fn outcome(
+        &self,
+        id: u64,
+        candidate: &Candidate,
+        by: u32,
+        stamp: Option<Stamp>,
+    ) -> Result<Object, Error> {
+        let o = self.get(id).ok_or(Error::NotFound)?;
+        let old = o.latest();
+        let (mut name, mut collection, mut trashed) =
+            (o.name.clone(), o.collection.clone(), o.trashed);
+        let revision = match candidate {
+            Candidate::End => old.again(by, stamp),
+            Candidate::Restore { rev, baseline } => {
+                trashed = false;
+                Revision {
+                    restored_from: *rev,
+                    baseline: *baseline,
+                    ..o.at(*rev).ok_or(Error::NotFound)?.again(by, stamp)
+                }
+            }
+            Candidate::Edit(d) => {
+                let mut r = old.again(by, stamp);
+                match &d.content {
+                    Some(Content::Text(t)) => (r.text, r.data) = (old.share(t.clone()), None),
+                    Some(Content::Bytes(b)) => {
+                        (r.text, r.data) = (Rc::default(), Some(Rc::new(b.clone())))
+                    }
+                    None => {}
+                }
+                if let Some(p) = &d.properties {
+                    r.properties = p.clone();
+                }
+                r.binding = d.binding.or(r.binding);
+                r.schema = d.schema.clone().or(r.schema);
+                name = d.name.clone().unwrap_or(name);
+                collection = d.collection.clone().unwrap_or(collection);
+                trashed = d.trashed.unwrap_or(trashed);
+                r
+            }
+        };
+        Ok(Object {
+            name,
+            collection,
+            trashed,
+            revisions: alloc::vec![revision],
+            names: Vec::new(),
+        })
     }
 
     /// Whether `by` may read (`write`: write) `id`, as [`Store::can`], and is not a person
@@ -1153,24 +1381,35 @@ impl Store {
                 text,
                 reason,
             } => {
-                let o = self.get(*id).ok_or(Error::NotFound)?;
-                if !g.is_governed(*id)
-                    || (*base == 0 && !text.is_empty())
-                    || text.len() > MAX_TEXT
-                    || !(reason.is_empty() || valid_name(reason))
-                {
+                if (*base == 0 && !text.is_empty()) || text.len() > MAX_TEXT {
                     return Err(Error::Malformed);
                 }
-                if !writer(*id) {
-                    return Err(Error::Denied);
+                self.check_proposal(by, *id, *base, reason, false)?;
+            }
+            Change::ProposeObject {
+                id,
+                base,
+                candidate,
+                reason,
+                joins,
+            } => {
+                if (*base == 0) != (*candidate == Candidate::End) {
+                    return Err(Error::Malformed);
                 }
-                if *base != 0 && *base != o.revision() {
-                    return Err(Error::Conflict);
+                let edits = *candidate != Candidate::End;
+                self.check_proposal(by, *id, *base, reason, edits)?;
+                match self.joined(by, *id, *base, candidate, *joins)? {
+                    Some((all, _)) => self.check_candidate(*id, &all)?,
+                    None => self.check_candidate(*id, candidate)?,
                 }
-                let mine = g.pending.values().filter(|p| p.by == by).count();
-                if mine >= governance::MAX_PER_PERSON || g.pending.len() >= governance::MAX_PENDING
+                // A baseline is named only by who may see that it holds this revision.
+                if let Candidate::Restore { rev, baseline } = candidate
+                    && *baseline != 0
+                    && baseline::find(self, *baseline, by, |o| self.allowed(by, o, false))
+                        .and_then(|b| b.objects.get(id))
+                        .is_none_or(|f| f.rev != *rev)
                 {
-                    return Err(Error::Exhausted);
+                    return Err(Error::Denied);
                 }
             }
             Change::Decide {
@@ -1188,11 +1427,69 @@ impl Store {
                     if p.base != 0 && p.base != self.get(p.id).ok_or(Error::NotFound)?.revision() {
                         return Err(Error::Conflict);
                     }
+                    self.check_candidate(p.id, &p.candidate)?;
                 } else if !approver && by != p.by {
                     return Err(Error::Denied);
                 }
             }
             _ => unreachable!("only governance records"),
+        }
+        Ok(())
+    }
+
+    /// `candidate` added to the pending edit it joins, with that one's reason; `None` when
+    /// it stands alone.
+    fn joined(
+        &self,
+        by: u32,
+        id: u64,
+        base: u64,
+        candidate: &Candidate,
+        joins: bool,
+    ) -> Result<Option<(Candidate, String)>, Error> {
+        let waiting = self.governance.edit_of(id, by);
+        let Some(p) = waiting.filter(|p| joins && base != 0 && p.base == base) else {
+            return Ok(None);
+        };
+        match (&p.candidate, candidate) {
+            (_, Candidate::Edit(later)) if *later == Draft::default() => Err(Error::Malformed),
+            (Candidate::Edit(earlier), Candidate::Edit(later)) => {
+                let now = &self.get(id).ok_or(Error::NotFound)?.latest().properties;
+                let all = earlier.clone().then(later.clone(), now);
+                Ok(Some((Candidate::Edit(all), p.reason.clone())))
+            }
+            (Candidate::Restore { .. }, Candidate::Restore { .. }) => Ok(None),
+            _ => Err(Error::Conflict),
+        }
+    }
+
+    /// Who may propose on `id`, on which revision, and how many (`replaces`: this proposal
+    /// takes the place of the person's pending edit of it).
+    fn check_proposal(
+        &self,
+        by: u32,
+        id: u64,
+        base: u64,
+        reason: &str,
+        replaces: bool,
+    ) -> Result<(), Error> {
+        let g = &self.governance;
+        let o = self.get(id).ok_or(Error::NotFound)?;
+        if !g.is_governed(id) || !(reason.is_empty() || valid_name(reason)) {
+            return Err(Error::Malformed);
+        }
+        if !self.acl.enforced() || !self.allowed(by, id, true) {
+            return Err(Error::Denied);
+        }
+        if base != 0 && base != o.revision() {
+            return Err(Error::Conflict);
+        }
+        let freed = (replaces && g.edit_of(id, by).is_some()) as usize;
+        let mine = g.pending.values().filter(|p| p.by == by).count();
+        if mine - freed >= governance::MAX_PER_PERSON
+            || g.pending.len() - freed >= governance::MAX_PENDING
+        {
+            return Err(Error::Exhausted);
         }
         Ok(())
     }
@@ -1299,24 +1596,23 @@ impl Store {
             | Change::LoginFailed { .. } => 0,
             Change::Govern { .. } => 64,
             Change::Propose { text, .. } => 512 + MAX_NAME + text.len(),
-            // The proposal's text was charged when proposed; an applied one copies the
-            // current fields and type into the new revision, as a revision does.
+            Change::ProposeObject { candidate, .. } => 512 + MAX_NAME + candidate.size(),
+            // The candidate's content was charged when proposed; the revision it makes
+            // holds its fields and type besides, as any revision does.
             Change::Decide {
                 proposal,
                 approve: true,
                 ..
             } => {
-                let latest = self
-                    .governance
-                    .pending
-                    .get(proposal)
-                    .filter(|p| p.base != 0)
-                    .and_then(|p| self.get(p.id))
-                    .map(|o| o.latest());
-                let none = Properties::new();
-                let (properties, schema) =
-                    latest.map_or((&none, None), |r| (&r.properties, r.schema.as_ref()));
-                revision_cost(0, properties, schema) + MAX_NAME + 64
+                let p = self.governance.pending.get(proposal);
+                match p.filter(|p| p.candidate != Candidate::End) {
+                    Some(p) => {
+                        let made = self.outcome(p.id, &p.candidate, p.by, None)?;
+                        let r = made.latest();
+                        revision_cost(0, &r.properties, r.schema.as_ref()) + 2 * MAX_NAME + 64
+                    }
+                    None => 64,
+                }
             }
             Change::Decide { .. } => 64,
             Change::Baseline { objects, .. } => 512 + 2 * MAX_NAME + 96 * objects.len(),
@@ -1550,17 +1846,37 @@ impl Store {
                 text,
                 reason,
             } => {
-                let g = &mut self.governance;
-                g.last += 1;
-                let p = governance::Proposal {
-                    id,
-                    by: principal,
-                    base,
-                    text: Rc::new(text),
-                    reason,
+                let candidate = if base == 0 {
+                    Candidate::End
+                } else {
+                    Candidate::Edit(Draft {
+                        content: Some(Content::Text(text)),
+                        ..Draft::default()
+                    })
                 };
-                g.pending.insert(g.last, p);
-                (id, g.last)
+                (
+                    id,
+                    self.governance.add(id, principal, base, candidate, reason),
+                )
+            }
+            Change::ProposeObject {
+                id,
+                base,
+                mut candidate,
+                mut reason,
+                joins,
+            } => {
+                if let Some((all, why)) = self.joined(principal, id, base, &candidate, joins)? {
+                    candidate = all;
+                    if reason.is_empty() {
+                        reason = why;
+                    }
+                }
+                let g = &mut self.governance;
+                if candidate != Candidate::End {
+                    g.drop_on(id, |p| p.by != principal || p.candidate == Candidate::End);
+                }
+                (id, g.add(id, principal, base, candidate, reason))
             }
             Change::Decide {
                 proposal,
@@ -1575,31 +1891,29 @@ impl Store {
                 if !approve {
                     return Ok((p.id, 0));
                 }
-                if p.base == 0 {
+                if p.candidate == Candidate::End {
                     self.governance.governed.remove(&p.id);
                     self.governance.drop_on(p.id, |_| false);
                     return Ok((p.id, 0));
                 }
+                let time = stamp.as_ref().map_or(0, |t| t.time);
+                let mut made = self.outcome(p.id, &p.candidate, p.by, stamp)?;
+                let mut revision = made.revisions.remove(0);
+                revision.approval = Some(Approval {
+                    approver: principal,
+                    reason: p.reason,
+                    baseline,
+                });
                 let o = self.objects.get_mut(&p.id).ok_or(Error::NotFound)?;
-                let old = o.latest();
-                let revision = Revision {
-                    approval: Some(Approval {
-                        approver: principal,
-                        reason: p.reason,
-                        baseline,
-                    }),
-                    text: if old.text == p.text {
-                        Rc::clone(&old.text)
-                    } else {
-                        p.text
-                    },
-                    data: None,
-                    ..old.again(p.by, stamp)
-                };
+                if made.name != o.name {
+                    o.names.push((time, made.name.clone()));
+                }
+                (o.name, o.collection, o.trashed) = (made.name, made.collection, made.trashed);
                 o.revisions.push(revision);
                 let rev = o.revision();
                 // Proposals on the replaced revision can no longer apply.
-                self.governance.drop_on(p.id, |q| q.base == 0);
+                self.governance
+                    .drop_on(p.id, |q| q.candidate == Candidate::End);
                 (p.id, rev)
             }
             Change::Baseline {
@@ -1630,6 +1944,14 @@ impl Store {
             }
         })
     }
+}
+
+/// Whether `o` may become a type defined by `schema`, or have its definition changed.
+fn check_definition(o: &Object, schema: &Schema) -> Result<(), Error> {
+    if o.latest().binding.is_some() || !o.latest().properties.is_empty() {
+        return Err(Error::Malformed);
+    }
+    schema::check(schema)
 }
 
 /// The object a change modifies directly (not through governance), if any.
@@ -1769,6 +2091,34 @@ mod tests {
             !o.matches("caffè", all),
             "only the current revision is searched"
         );
+    }
+
+    #[test]
+    fn documents_leave_room_for_sessions_and_administration() {
+        let rec = |principal, change| Record {
+            stamp: None,
+            principal,
+            change,
+        };
+        let create = rec(
+            7,
+            Change::Create {
+                id: 1,
+                name: "n".into(),
+                text: "".into(),
+            },
+        );
+        let login = rec(SYSTEM, Change::Login { principal: 1000 });
+        let disable = rec(1000, Change::Disable { principal: 1001 });
+        assert_eq!(create.leaves_free(), crate::RESERVED);
+        assert_eq!((login.leaves_free(), disable.leaves_free()), (0, 0));
+        let mut s = Store {
+            projected_bytes: MAX_PROJECTED_BYTES - crate::RESERVED as usize,
+            ..Store::default()
+        };
+        assert_eq!(s.apply(create.clone()), Err(Error::Exhausted));
+        s.projected_bytes -= 64 * 1024;
+        assert!(s.apply(create).is_ok());
     }
 
     #[test]

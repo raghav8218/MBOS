@@ -134,8 +134,7 @@ enum Msg {
     ShareAccess(Option<usize>),
     Approval,
     Govern(Option<usize>),
-    PickProposal(Option<usize>),
-    Decision(Option<usize>),
+    EndApproval(Option<usize>),
 }
 
 /// Which documents the list shows.
@@ -348,7 +347,7 @@ fn describe(f: Failure) -> String {
     match f {
         Failure::Service(ModelError::Denied) => "Not allowed for this app".into(),
         Failure::Service(ModelError::Conflict) => {
-            "Changed meanwhile by another app; try again".into()
+            "Changed meanwhile, or your proposal waiting in Approvals must be withdrawn first; then try again".into()
         }
         Failure::Service(ModelError::Malformed) => "Not accepted (check the name)".into(),
         Failure::Service(ModelError::Unavailable) => "The document store is unavailable".into(),
@@ -364,7 +363,7 @@ fn describe(f: Failure) -> String {
             "The document store restarted: close Documents and open it again".into()
         }
         Failure::Protocol => "Unexpected answer from the document store".into(),
-        Failure::Proposed(_) => "Waiting for another person's approval".into(),
+        Failure::Proposed(_) => "Proposed: it waits for another person's approval".into(),
     }
 }
 
@@ -469,8 +468,6 @@ struct Explorer {
     /// The selected document requires approval, and its pending proposals (ADR-0028).
     governed: bool,
     proposals: Vec<mbos_client::model::proto::Pending>,
-    /// The proposal being decided: number, reviewed digest (none: refuse only), one's own.
-    deciding: Option<(u64, Option<[u8; 32]>, bool)>,
 }
 
 impl Explorer {
@@ -536,7 +533,6 @@ impl Explorer {
             approval_btn: WidgetId::NONE,
             governed: false,
             proposals: Vec::new(),
-            deciding: None,
             people,
             me,
         };
@@ -946,30 +942,39 @@ impl Explorer {
                 Msg::Govern,
             );
         }
-        let mut m = MessageBox::new(
-            "Waiting for approval",
-            &if self.proposals.is_empty() {
-                format!("\u{201c}{name}\u{201d} requires approval. No proposal is waiting.")
-            } else {
-                format!("\u{201c}{name}\u{201d} requires approval. Pick a proposal to review it.")
-            },
-        )
-        .icon(Icon::Check);
-        for p in self.proposals.iter().take(3) {
-            let what = if p.base == 0 {
-                "stop requiring approval".into()
-            } else if p.reason.is_empty() {
-                "new text".into()
-            } else {
-                p.reason.clone()
-            };
-            m = m.button(&format!("{}: {what}", p.name));
-        }
+        // Reviewing and deciding is Approvals' work, started from the launcher.
+        let waiting: Vec<String> = self
+            .proposals
+            .iter()
+            .take(5)
+            .map(|p| {
+                let who = if p.by == self.me {
+                    "you"
+                } else {
+                    p.name.as_str()
+                };
+                let what = match (p.base, p.reason.as_str()) {
+                    (0, _) => "stop requiring approval".into(),
+                    (_, "") => "a change".into(),
+                    (_, reason) => String::from(reason),
+                };
+                format!("\n\u{2022} {who}: {what}")
+            })
+            .collect();
+        let text = if waiting.is_empty() {
+            format!("\u{201c}{name}\u{201d} requires approval. No proposal is waiting.")
+        } else {
+            format!(
+                "\u{201c}{name}\u{201d} requires approval. Open Approvals from the launcher to read, approve, refuse or withdraw:{}",
+                waiting.concat()
+            )
+        };
+        let mut m = MessageBox::new("Requires approval", &text).icon(Icon::Check);
         if self.owner() == Some(self.me) {
             m = m.button("Stop requiring approval");
         }
         self.dialogs
-            .message(ui, m.cancel("Close"), Msg::PickProposal);
+            .message(ui, m.cancel("Close"), Msg::EndApproval);
     }
 
     fn govern(&mut self, ui: &mut Ui<Msg>, on: bool) {
@@ -993,131 +998,6 @@ impl Explorer {
             if on { "on" } else { "off" }
         );
         self.reshow(ui, id);
-    }
-
-    /// A proposal picked: one's own may be withdrawn, another's is reviewed.
-    fn pick_proposal(&mut self, ui: &mut Ui<Msg>, pick: Option<usize>) {
-        let Some(i) = pick else { return };
-        let Some(p) = self.proposals.iter().take(3).nth(i).cloned() else {
-            // The button after the proposals.
-            return self.govern(ui, false);
-        };
-        let Some(c) = self.client.as_mut() else {
-            return;
-        };
-        if p.by == self.me {
-            self.deciding = Some((p.proposal, None, true));
-            return self.dialogs.message(
-                ui,
-                MessageBox::new(
-                    "Your proposal",
-                    "It waits for another person who can edit the document. Withdraw it?",
-                )
-                .icon(Icon::Check)
-                .destructive("Withdraw")
-                .cancel("Keep"),
-                Msg::Decision,
-            );
-        }
-        let r = match c.review(p.proposal) {
-            Ok(r) => r,
-            Err(Failure::Service(ModelError::Denied)) => {
-                return self.say(ui, "Only another person who can edit it reviews a proposal");
-            }
-            Err(f) => return self.say(ui, &describe(f)),
-        };
-        println!("objects: reviewing proposal {} by {}", p.proposal, p.name);
-        // The dialog shows where the text changes; a text longer than one reply cannot be
-        // shown whole, so it can only be refused here (I3 of the review of ADR-0028).
-        let whole = r.text.len() + 4 <= mbos_client::model::proto::CHUNK;
-        let what = if r.base == 0 {
-            "End the approval requirement: changes are saved directly again.".into()
-        } else if !whole {
-            "The proposed text is too long to review here (over 48 KiB): refuse it, or ask for a shorter change.".into()
-        } else {
-            let current = self.read(ui, r.id, r.base).unwrap_or_default();
-            let (old, new) = (current.chars().count(), r.text.chars().count());
-            match mbos_client::model::governance::first_difference(&current, &r.text) {
-                None => "The same text as now.".into(),
-                Some(at) => {
-                    let start = at.saturating_sub(80);
-                    let mut excerpt: String = r.text.chars().skip(start).take(400).collect();
-                    if start > 0 {
-                        excerpt.insert(0, '\u{2026}');
-                    }
-                    if start + 400 < new {
-                        excerpt.push('\u{2026}');
-                    }
-                    let impact = match r.impact.len() {
-                        0 => String::new(),
-                        1 => "\n\nIt affects 1 document that uses it.".into(),
-                        n => format!("\n\nIt affects {n} documents that use it."),
-                    };
-                    format!(
-                        "Revision {}: {old} to {new} characters, changed from character {}:\n\n{excerpt}{impact}",
-                        r.base + 1,
-                        at + 1
-                    )
-                }
-            }
-        };
-        let reason = if p.reason.is_empty() {
-            String::new()
-        } else {
-            format!("\u{201c}{}\u{201d}\n\n", p.reason)
-        };
-        self.deciding = Some((p.proposal, whole.then_some(r.digest), false));
-        self.dialogs.message(
-            ui,
-            if whole {
-                MessageBox::new(
-                    &format!("Proposal by {}", p.name),
-                    &format!("{reason}{what}"),
-                )
-                .icon(Icon::Check)
-                .button("Approve")
-                .destructive("Refuse")
-                .cancel("Cancel")
-            } else {
-                // Refuse is the only answer: no digest is kept, so it cannot approve.
-                MessageBox::new(
-                    &format!("Proposal by {}", p.name),
-                    &format!("{reason}{what}"),
-                )
-                .icon(Icon::Warning)
-                .destructive("Refuse")
-                .cancel("Cancel")
-            },
-            Msg::Decision,
-        );
-    }
-
-    fn decide(&mut self, ui: &mut Ui<Msg>, answer: Option<usize>) {
-        let (Some((n, digest, own)), Some(answer), Some(id)) =
-            (self.deciding.take(), answer, self.id)
-        else {
-            return;
-        };
-        let Some(c) = self.client.as_mut() else {
-            return;
-        };
-        let r = match (digest, answer) {
-            (Some(d), 0) => c.approve(n, d).map(|()| "Approved"),
-            _ => c
-                .refuse(n)
-                .map(|()| if own { "Withdrawn" } else { "Refused" }),
-        };
-        match r {
-            Ok(done) => {
-                println!("objects: proposal {n} {}", done.to_lowercase());
-                self.say(ui, done);
-            }
-            Err(Failure::Service(ModelError::Conflict)) => {
-                self.say(ui, "Something changed meanwhile: review the proposal again")
-            }
-            Err(f) => self.say(ui, &describe(f)),
-        }
-        self.reload(ui, Some(id));
     }
 
     /// Shows `id` again (its header and revisions) if it is listed.
@@ -1291,10 +1171,21 @@ impl Explorer {
         match r {
             Ok(r) => Some(r),
             Err(f) => {
-                self.say(ui, &describe(f));
+                self.failed(ui, f);
                 None
             }
         }
+    }
+
+    /// Says why a request did not commit; a change that was proposed instead is shown as
+    /// waiting (its reason went with it).
+    fn failed(&mut self, ui: &mut Ui<Msg>, f: Failure) {
+        if let (Failure::Proposed(n), Some(id)) = (f, self.id) {
+            println!("objects: change of object {id} proposed as proposal {n}");
+            self.noted(ui);
+            self.reshow(ui, id);
+        }
+        self.say(ui, &describe(f));
     }
 
     /// The whole text of revision `rev` (0: current) of `id`.
@@ -1508,7 +1399,7 @@ impl Explorer {
         });
         let (id, rev) = match made {
             Some(Ok(v)) => v,
-            Some(Err(f)) => return self.say(ui, &describe(f)),
+            Some(Err(f)) => return self.failed(ui, f),
             None => return,
         };
         self.noted(ui);
@@ -2266,7 +2157,7 @@ impl Explorer {
                     ui,
                     "Only a document without fields or type can become a type.",
                 ),
-                Some(Err(f)) => self.say(ui, &describe(f)),
+                Some(Err(f)) => self.failed(ui, f),
                 None => {}
             };
         }
@@ -2369,7 +2260,7 @@ impl Explorer {
                 self.name_of(id)
             )),
             Some(Err(Failure::Service(ModelError::Conflict))) => self.say(ui, "The document changed meanwhile: look again and retry."),
-            Some(Err(f)) => self.say(ui, &describe(f)),
+            Some(Err(f)) => self.failed(ui, f),
             None => {}
         }
     }
@@ -2421,7 +2312,7 @@ impl Explorer {
                 self.rev = 0;
                 self.reload(ui, Some(id));
             }
-            Some(Err(f)) => self.say(ui, &describe(f)),
+            Some(Err(f)) => self.failed(ui, f),
             None => {}
         }
     }
@@ -2640,7 +2531,7 @@ impl Explorer {
                 ui,
                 "Not accepted: too many fields, or not what this document's type allows.",
             ),
-            Some(Err(f)) => self.say(ui, &describe(f)),
+            Some(Err(f)) => self.failed(ui, f),
             None => {}
         }
     }
@@ -2914,8 +2805,8 @@ impl App for Explorer {
             Msg::Approval => self.ask_approval(ui),
             Msg::Govern(Some(0)) => self.govern(ui, true),
             Msg::Govern(_) => {}
-            Msg::PickProposal(pick) => self.pick_proposal(ui, pick),
-            Msg::Decision(answer) => self.decide(ui, answer),
+            Msg::EndApproval(Some(0)) if self.owner() == Some(self.me) => self.govern(ui, false),
+            Msg::EndApproval(_) => {}
             Msg::PickBackup => self.dialogs.file(
                 ui,
                 FileDialog::open()

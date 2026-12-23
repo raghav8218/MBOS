@@ -43,6 +43,7 @@ launcher grant, Editor object mode, xtask phase) and MBOS's own sources from
 | `mbos/user/modeld` | `/bin/modeld`, the single authoritative service; the only holder of `MODEL_STORE`. |
 | `mbos/user/objects` | `/bin/objects`, "Documents" in the launcher: list, create, history, restore, open in the Editor. |
 | `mbos/user/baselines` | `/bin/baselines`, opened from Documents: named baselines, their contents, comparison and restore (ADR-0029). |
+| `mbos/user/review` | `/bin/review`, "Approvals" in the launcher: what waits for this person, the whole change, approve or refuse (ADR-0030). |
 | `mbos/user/mbos-test` | `/bin/mbos-test`, guest acceptance driven by `arm64/model-test.py`. |
 | `mbos/xtask/e2e_mbos.rs` | `cargo xtask e2e --only mbos`, the graphical vertical slice. |
 
@@ -119,7 +120,7 @@ Documents delegates only the selected object to Editor using Client::delegate_ob
 
 Native semantic editing: Client::properties reads an exact revision (0=current); Client::write_properties replaces the complete typed map with an expected base revision. Only broad writer channels may mutate properties for now. Scoped readers receive Denied if any reference or schema binding is hidden; trace remains filtered. Preview validation before property commit is not an independent approval.
 
-Governed text commits: trusted Control::bind_governance creates proposal-only or approval-only channels. Request::ProposeText/ReviewProposal/ApproveProposal use distinct principals and one-use pending proposals bound to the journal head. ApprovedText journals the change and approval together. This path does not bind broad writers; a document that requires approval (ADR-0028) does, with durable proposals and approval in Documents. Pending proposals of this path are volatile and bounded to 16 (one per proposer).
+Changes of an object that requires approval become proposals of the whole object (ADR-0030); the volatile governance channels that came first were removed with it.
 
 Backup restoration now stages a protected sibling and publishes with filesystem rename/sync instead of truncating the active journal. Its crash testing is described next.
 

@@ -35,20 +35,31 @@ attempts in a row, each further attempt waits 30 s, doubling up to 15 minutes, a
 restarts. With two or more accounts, Back Up and Restore Backup are off (they copy every
 person's documents) and only the administrator sees the space used.
 
-**Approval** ([ADR-0028](adr/0028-arm64-mandatory-governance.md)). The owner of a document
-shared for editing can make it require approval: the check button in the header (Ctrl+P),
-then **Require approval**. From then on nobody, the owner included, changes it directly:
-saving it in the Editor keeps the text as a proposal ("Waiting for approval"), and renaming,
-moving, trashing, restoring, fields and types are refused. The same button lists the
-proposals waiting: pick one of yours to withdraw it, or another person's to see its text,
-reason and impact, then **Approve** or **Refuse**. Only another person who can edit the
-document approves; an approval is refused if anything changed after the review (review it
-again). Proposals survive logging out and restarting. **Stop requiring approval** is itself
-a proposal another person approves (unless no one else can edit it any more). Share is also
-Ctrl+U. Not private: files in
-Home (`/data/home`), and the disk image itself (not encrypted). Tests: `python3
-arm64/model-test.py "$STAGE"` phases `persons` and `persons-again` (guest), the desktop
-e2e logs in through the window.
+**Approval** ([ADR-0028](adr/0028-arm64-mandatory-governance.md),
+[ADR-0030](adr/0030-arm64-whole-object-proposals.md)). The owner of a document shared for
+editing can make it require approval: the check button in the header (Ctrl+P), then
+**Require approval**. From then on nobody, the owner included, changes any part of it
+directly: saving it in the Editor, setting or removing a field, a link or a type, importing a
+file as a new revision, renaming, moving, trashing and restoring are kept as a proposal
+("Proposed: it waits for another person's approval"). What you change on the same revision
+joins one proposal; a restore does not mix with other changes (withdraw the first in
+Approvals). The header says how many wait; readers see only "requires approval".
+
+Another person who can edit the document opens **Approvals** from the launcher: on the left
+every proposal waiting for them (and their own); choose one and read, on the right, the whole
+change: name,
+collection, Trash, type, each field and link before and after, the text line by line
+(`-` before, `+` after), a file's size and SHA-256, and the documents that follow it through
+live links. **Approve** (Ctrl+Enter) applies exactly that, all of it, as one revision;
+**Refuse** (Ctrl+D) drops it; one's own is **Withdrawn**. If anything changed after it was
+shown the approval is refused and the proposal is shown again. If the change touches something
+that is not shared with the approver, Approvals says so and it cannot be approved by them.
+Proposals survive logging out and restarting. **Stop requiring approval** (Ctrl+P, the owner)
+is itself a proposal another person approves (unless no one else can edit it any more).
+Share is also Ctrl+U. Not private: files in Home (`/data/home`), and the disk image itself
+(not encrypted). Tests: `python3 arm64/model-test.py "$STAGE"` phases `persons`, `governance`,
+`proposals` (hostile clients) and three power cuts during approvals; the desktop e2e
+(screenshots mbos-32 to mbos-36).
 
 **Details** (under the text in Documents) shows the revision on view: its type if it has
 one, its fields (`name = value`), its links to other documents (`live`: follows the
@@ -126,7 +137,8 @@ changed, with the whole difference (`-` before, `+` after), and documents that d
 but whose live links lead elsewhere. *Restore*: **Restore this document…** (Ctrl+R) or
 **Restore everything changed…** (Ctrl+Shift+R) says what will be restored and what follows it
 through live links, then adds to each a new revision that repeats the kept one: all of them
-or, if one cannot be changed (not yours to edit, requires approval, changed meanwhile), none.
+or, if one cannot be changed (not yours to edit, requires approval, changed meanwhile), none. One document that
+requires approval is restored alone, as a proposal.
 History keeps the revisions between, and names the baseline as the source. Names,
 collections and permissions are not restored. A baseline cannot be changed or deleted; a
 person can make 64. Tests: `model-test.py` phases `baselines`, `baselines-again` and two power

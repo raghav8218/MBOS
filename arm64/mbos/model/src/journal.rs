@@ -19,12 +19,18 @@ use vibe_crypto::hash::{Hash, Sha256};
 use vibe_crypto::mac::HmacSha256;
 
 use crate::store::{Record, Store};
-use crate::{Error, MAX_NAME, MAX_TEXT};
+use crate::{Error, MAX_TEXT};
 
 pub type Digest = [u8; 32];
 pub const HEADER: usize = 4 + 4 + 32;
-/// Largest record body: principal, a stamp, kind, three u64, two length-prefixed strings.
-pub const MAX_BODY: usize = 4 + crate::store::STAMP_BYTES + 1 + 24 + 8 + MAX_NAME + MAX_TEXT;
+/// Largest record body: the largest text, and room to spare for all that can come with it.
+/// Nothing larger may be committed ([`fits`]), or the journal would not open again.
+pub const MAX_BODY: usize = MAX_TEXT + 8 * 1024;
+
+/// Whether a frame can be read back.
+pub fn fits(frame: &[u8]) -> bool {
+    frame.len() <= HEADER + MAX_BODY
+}
 
 fn header_check(prev: &Digest, len: u32) -> [u8; 4] {
     let mut h = Sha256::new();

@@ -1123,6 +1123,11 @@ mod tests {
                 ..Draft::default()
             })
         };
+        // Every draft that is accepted, not only the one that is all text: a journal that
+        // took a larger record would not open again.
+        assert!(
+            4 + crate::store::STAMP_BYTES + 256 + MAX_NAME + MAX_DRAFT < crate::journal::MAX_BODY
+        );
         let largest = Record {
             stamp: Some(crate::store::Stamp {
                 time: 1,

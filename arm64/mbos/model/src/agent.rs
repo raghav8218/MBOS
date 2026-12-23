@@ -14,7 +14,8 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::codec::{Reader, Writer};
-use crate::store::Store;
+use crate::governance::{Candidate, Proposal};
+use crate::store::{Field, Store};
 use crate::{Error, MAX_NAME};
 
 /// Documents one grant names, and grants of one person that are in force.
@@ -39,11 +40,23 @@ pub struct Agent {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum State {
-    /// Approved, not known to have been carried out.
+    /// Approved, not started.
     Approved = 1,
-    Done = 2,
+    /// The key was given out: the receiver may have it or not. Tried again until done,
+    /// whatever becomes of the document.
+    Started = 2,
+    Done = 3,
     /// Never started: the document had changed.
-    Stale = 3,
+    Stale = 4,
+}
+
+impl State {
+    pub(crate) fn decode(v: u8) -> Result<State, Error> {
+        [State::Approved, State::Started, State::Done, State::Stale]
+            .into_iter()
+            .find(|s| *s as u8 == v)
+            .ok_or(Error::Malformed)
+    }
 }
 
 /// An approved effect outside the system.
@@ -59,6 +72,8 @@ pub struct Effect {
     /// The receiver, and what it gets.
     pub to: String,
     pub message: String,
+    /// The same every time it is tried, another for every other approval.
+    pub key: [u8; 16],
     pub state: State,
 }
 
@@ -72,17 +87,19 @@ pub enum What {
     Withdrawn = 4,
     /// The document changed first: it can no longer be approved, or carried out.
     Stale = 5,
-    /// The effect was carried out.
-    Done = 6,
+    /// The effect began to be carried out.
+    Started = 6,
+    Done = 7,
 }
 
 impl What {
-    pub const ALL: [What; 6] = [
+    pub const ALL: [What; 7] = [
         What::Proposed,
         What::Approved,
         What::Refused,
         What::Withdrawn,
         What::Stale,
+        What::Started,
         What::Done,
     ];
 }
@@ -109,12 +126,16 @@ pub fn valid(to: &str, message: &str) -> bool {
         && !message.chars().any(|c| c.is_control() && c != '\n')
 }
 
-/// The effect's key: the same every time it is tried, another in every other installation.
-pub fn key(store: &Store, proposal: u64) -> Option<[u8; 16]> {
+/// The key of the effect approved as `proposal` when the journal's head was `head`. The head
+/// covers all that came before, so a journal restored from a backup or copied to another
+/// installation does not give it again to something else.
+pub(crate) fn key(head: &[u8; 32], proposal: u64) -> [u8; 16] {
     let mut w = Writer::default();
-    w.0.extend(store.instance?);
+    w.0.extend(b"effect");
+    w.0.extend(head);
     w.u64(proposal);
-    crate::bundle::seal(&w.0).first_chunk().copied()
+    let d = crate::bundle::seal(&w.0);
+    core::array::from_fn(|i| d[i])
 }
 
 pub(crate) fn encode_grants(v: &[(u64, bool)], w: &mut Writer) {
@@ -199,6 +220,23 @@ impl Store {
         }
     }
 
+    /// Drops the changes agents proposed of the very part a person has just set.
+    pub(crate) fn drop_set(&mut self, id: u64, field: &Field, by: u32, time: u64) {
+        let sets = |p: &Proposal| match &p.candidate {
+            Candidate::Edit(d) => match field {
+                Field::Name(_) => d.name.is_some(),
+                Field::Collection(_) => d.collection.is_some(),
+                Field::Trashed(_) => d.trashed.is_some(),
+            },
+            _ => false,
+        };
+        let all = self.governance.pending.iter();
+        let old = all.filter(|(_, p)| p.id == id && p.agent != 0 && sets(p));
+        for n in old.map(|(n, _)| *n).collect::<Vec<_>>() {
+            self.close(n, What::Stale, by, time);
+        }
+    }
+
     /// The end of governance of `id`: what persons proposed no longer needs approval. What
     /// agents proposed always does.
     pub(crate) fn withdraw_persons(&mut self, id: u64, by: u32, time: u64) {
@@ -232,7 +270,7 @@ mod tests {
     use super::*;
     use crate::SYSTEM;
     use crate::acl::FIRST_PRINCIPAL;
-    use crate::governance::{Candidate, Content, Draft};
+    use crate::governance::{Content, Draft};
     use crate::journal::{frame, replay};
     use crate::store::{Change, Record};
 
@@ -504,34 +542,73 @@ mod tests {
     fn an_effect_is_approved_once_and_done_once() {
         let mut j = world();
         let n = j.propose(1, 1, effect("supplier")).unwrap();
-        let k = key(&j.store, n).unwrap();
         j.decide(ANNA, n, true).unwrap();
         assert_eq!(j.store.get(1).unwrap().revision(), 1, "not a change");
         assert_eq!(j.store.effects[&n].state, State::Approved);
         assert_eq!(j.decide(ANNA, n, true), Err(Error::NotFound), "once");
-        assert_eq!(key(&j.store, n), Some(k), "the same whenever it is tried");
-        assert_ne!(key(&j.store, n + 1), Some(k));
-        let outcome = |done| Change::Outcome { proposal: n, done };
-        assert_eq!(
-            j.go(ANNA, outcome(false)),
-            Err(Error::Malformed),
-            "not stale"
-        );
-        j.go(ANNA, outcome(true)).unwrap();
-        assert_eq!(j.go(ANNA, outcome(true)), Err(Error::Malformed), "once");
+        let outcome = |proposal, state| Change::Outcome { proposal, state };
+        for no in [State::Approved, State::Done, State::Stale] {
+            assert_eq!(j.go(ANNA, outcome(n, no)), Err(Error::Malformed));
+        }
+        j.go(ANNA, outcome(n, State::Started)).unwrap();
+        // The receiver may have it: a change of the document does not make it unsent.
+        j.write(1, "changed meanwhile");
+        for no in [State::Approved, State::Started, State::Stale] {
+            assert_eq!(j.go(ANNA, outcome(n, no)), Err(Error::Malformed));
+        }
+        j.go(ANNA, outcome(n, State::Done)).unwrap();
+        for no in [State::Started, State::Done, State::Stale] {
+            assert_eq!(j.go(ANNA, outcome(n, no)), Err(Error::Malformed), "once");
+        }
         assert_eq!(j.steps(1).last(), Some(&(1, What::Done, ANNA, 1)));
-        // Approved, then the document changed before it was carried out.
+        // Approved, then the document changed before it was started.
         let n = j.propose(1, 1, effect("supplier")).unwrap();
         j.decide(ANNA, n, true).unwrap();
         j.write(1, "changed");
-        let stale = Change::Outcome {
-            proposal: n,
-            done: false,
-        };
-        j.go(ANNA, stale).unwrap();
+        let started = outcome(n, State::Started);
+        assert_eq!(j.go(ANNA, started), Err(Error::Malformed));
+        j.go(ANNA, outcome(n, State::Stale)).unwrap();
         assert_eq!(j.store.effects[&n].state, State::Stale);
         for (to, message) in [("", "x"), ("a", " "), ("a\n", "x"), ("a", "\u{7}")] {
             assert!(!valid(to, message));
         }
+    }
+
+    #[test]
+    fn a_restored_backup_does_not_give_a_key_again() {
+        let mut j = world();
+        let (backup, head) = (j.bytes.clone(), j.head);
+        let n = j.propose(1, 1, effect("supplier")).unwrap();
+        j.decide(ANNA, n, true).unwrap();
+        let mut again = J {
+            store: replay(&backup).unwrap().store,
+            bytes: backup,
+            head,
+        };
+        let m = again.propose(1, 1, effect("another")).unwrap();
+        again.decide(ANNA, m, true).unwrap();
+        assert_eq!(n, m);
+        assert_ne!(j.store.effects[&n].key, again.store.effects[&m].key);
+    }
+
+    #[test]
+    fn a_direct_rename_outdates_the_name_an_agent_proposed() {
+        let mut j = world();
+        let name = |n: &str| {
+            Candidate::Edit(Draft {
+                name: Some(n.into()),
+                ..Draft::default()
+            })
+        };
+        let field = Field::Name("a person's".into());
+        let n = j.propose(1, 1, name("an agent's")).unwrap();
+        j.go(ANNA, Change::Set { id: 1, field }).unwrap();
+        assert_eq!(j.decide(ANNA, n, true), Err(Error::NotFound));
+        assert_eq!(j.store.get(1).unwrap().name, "a person's");
+        assert_eq!(j.steps(1).last(), Some(&(1, What::Stale, ANNA, 1)));
+        j.propose(1, 1, edit("text")).unwrap();
+        let field = Field::Collection("c".into());
+        j.go(ANNA, Change::Set { id: 1, field }).unwrap();
+        assert_eq!(j.store.governance.pending.len(), 1, "another part");
     }
 }

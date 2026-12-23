@@ -413,6 +413,11 @@ fn interrupted(t: &mut T, a: &mut Client, work: u64) {
 pub fn agents_again(t: &mut T, ctl: &Control) {
     let mut a = Client::from_handle(ctl.bind_approver(ANNA).unwrap());
     let left = a.effects().unwrap_or_default();
+    // A change of the document does not make what was sent unsent.
+    let changed = left.iter().all(|e| {
+        let base = a.read(e.id, 0).map_or(0, |d| d.rev);
+        a.write(e.id, base, "dopo").is_ok()
+    });
     let mut new = 0;
     let done = left.iter().all(|e| {
         a.carry_out(e.id, e.number, |e| match outbox::receive(OUT, e) {
@@ -425,8 +430,8 @@ pub fn agents_again(t: &mut T, ctl: &Control) {
         .is_ok()
     });
     t.check(
-        left.len() == 1 && done && new == 0 && received() == 2,
-        "after a reboot the effect is tried again and received once",
+        left.len() == 1 && changed && done && new == 0 && received() == 2,
+        "after a reboot and a change the effect is tried again, and received once",
     );
     let live = a.agents().unwrap_or_default();
     let states: Vec<bool> = live.iter().map(|a| a.ended).collect();

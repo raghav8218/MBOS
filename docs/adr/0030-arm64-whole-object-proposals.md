@@ -89,6 +89,12 @@ stale or partial approval was found, and nothing in `DelegateRead`. Findings and
 | Channels of ended sessions could take every place | two kept for login (11) |
 | Listing baselines costs a permission check per frozen object | open, below |
 
+A later review (of ADR-0031 to 0033) found one more defect here, critical and older than this
+decision: the service accepted a proposal whose record was up to two bytes larger than replay
+allowed (the largest text with a name, a trash state and the longest reason), and the journal
+did not open at the next start. Fixed: the limit for a record has room to spare, such journals open again, and
+nothing that could not be read back is ever appended.
+
 ## Consequences
 
 - Properties, types and files of a governed object are no longer frozen, and the 400-character

@@ -612,6 +612,9 @@ impl Service {
             return Err(Error::Conflict);
         }
         let (bytes, head) = journal::frame(&self.head, &rec);
+        if !journal::fits(&bytes) {
+            return Err(Error::Malformed);
+        }
         if !journal_room(self.end + rec.leaves_free(), bytes.len()) {
             println!("modeld: the journal is full ({} bytes); refused", self.end);
             return Err(Error::Exhausted);
@@ -823,9 +826,15 @@ impl Service {
         principal_staged: usize,
     ) -> Result<Reply, Error> {
         let text = data;
-        if !self.writer(s) && s.agent.is_none() {
+        let agent = s.agent.map(|n| self.store.agents.get(&n));
+        if match agent {
+            Some(a) => a.is_none_or(|a| a.ended),
+            None => !self.writer(s),
+        } {
             return Err(Error::Denied);
         }
+        // Their agents leave a person room for the largest text.
+        let most = MAX_PRINCIPAL_DRAFTS - if agent.is_some() { MAX_TEXT } else { 0 };
         if offset == 0 {
             parts.clear();
         } else if offset as usize != parts.len() {
@@ -839,7 +848,7 @@ impl Service {
             return Err(Error::Malformed);
         }
         if others + parts.len() + text.len() > MAX_DRAFTS
-            || principal_others + parts.len() + text.len() > MAX_PRINCIPAL_DRAFTS
+            || principal_others + parts.len() + text.len() > most
         {
             return Err(Error::Exhausted);
         }
@@ -1058,12 +1067,11 @@ impl Service {
                     return Err(Error::Denied);
                 }
                 let mine = self.store.effects.iter().filter(|(_, e)| {
-                    e.approver == by
-                        && e.state == State::Approved
+                    matches!(e.state, State::Approved | State::Started)
                         && self.may(s, e.id, Operation::Write)
                 });
                 let (v, _) = page(
-                    mine.filter_map(|(n, e)| self.effect(*n, e)),
+                    mine.map(|(_, e)| self.effect(e)),
                     |e| e.number,
                     |e| 40 + e.to.len() + e.message.len(),
                 );
@@ -1073,35 +1081,30 @@ impl Service {
                 if !s.approve || !self.may(s, id, Operation::Write) {
                     return Err(Error::Denied);
                 }
+                let waits = |e: &Effect| matches!(e.state, State::Approved | State::Started);
                 let all = &self.store.effects;
                 let (n, e) = all
                     .iter()
-                    .find(|(_, e)| e.id == id && e.number == number && e.state == State::Approved)
+                    .find(|(_, e)| e.id == id && e.number == number && waits(e))
                     .ok_or(Error::NotFound)?;
-                let (proposal, base) = (*n, e.base);
+                let (proposal, info, was) = (*n, self.effect(e), e.state);
+                let same = self.store.get(id).is_some_and(|o| o.revision() == e.base);
                 if matches!(req, Request::EffectDone { .. }) {
-                    commit(
-                        self,
-                        Change::Outcome {
-                            proposal,
-                            done: true,
-                        },
-                    )?;
+                    let state = State::Done;
+                    commit(self, Change::Outcome { proposal, state })?;
                     return Ok(Reply::Done);
                 }
-                // Approved for a document that has changed since: never sent.
-                if self.store.get(id).is_none_or(|o| o.revision() != base) {
-                    commit(
-                        self,
-                        Change::Outcome {
-                            proposal,
-                            done: false,
-                        },
-                    )?;
-                    return Err(Error::Conflict);
+                // On record before the key leaves: from then on the receiver may have it,
+                // and only the same key again can tell.
+                if was == State::Approved {
+                    let state = if same { State::Started } else { State::Stale };
+                    commit(self, Change::Outcome { proposal, state })?;
+                    // Approved for a document that has changed since: never sent.
+                    if !same {
+                        return Err(Error::Conflict);
+                    }
                 }
-                let e = self.effect(proposal, e).ok_or(Error::Unavailable)?;
-                Ok(Reply::Effects(alloc::vec![e]))
+                Ok(Reply::Effects(alloc::vec![info]))
             }
             Request::Audit { after } => {
                 // Who may only read is not told of proposals.
@@ -1131,14 +1134,14 @@ impl Service {
         }
     }
 
-    fn effect(&self, proposal: u64, e: &Effect) -> Option<EffectInfo> {
-        Some(EffectInfo {
+    fn effect(&self, e: &Effect) -> EffectInfo {
+        EffectInfo {
             id: e.id,
             number: e.number,
-            key: mbos_model::agent::key(&self.store, proposal)?,
+            key: e.key,
             to: e.to.clone(),
             message: e.message.clone(),
-        })
+        }
     }
 
     fn audit_line(&self, at: u64, id: u64, x: &mbos_model::agent::Step) -> AuditLine {
@@ -1214,20 +1217,22 @@ impl Service {
                 let plan = bundle::plan(&self.store, p, &b)?;
                 let names = b.model.objects.values().map(|o| (false, &o.name));
                 let kept = b.model.baselines.values().map(|b| (true, &b.name));
-                let verdicts = plan.objects.iter().map(|(_, v)| *v);
-                let verdicts = verdicts.chain(plan.baselines.values().map(|(_, v)| *v));
+                let other = |id: u64| self.store.owner(id).is_some_and(|o| o != p);
+                let verdicts = plan.objects.iter().map(|(id, v)| (*v, other(*id)));
+                let verdicts = verdicts.chain(plan.baselines.values().map(|(_, v)| (*v, false)));
                 let lines = names.chain(kept).zip(verdicts).zip(1..);
                 let (items, next) = page(
                     lines
-                        .map(|(((baseline, name), verdict), at)| PlanItem {
+                        .map(|(((baseline, name), (verdict, theirs)), at)| PlanItem {
                             at,
+                            theirs,
                             baseline,
                             name: name.clone(),
                             verdict,
                         })
                         .filter(|i| i.at > after),
                     |i| i.at,
-                    |i| 8 + 1 + 4 + i.name.len() + 17,
+                    |i| 8 + 2 + 4 + i.name.len() + 17,
                 );
                 Ok(Reply::Plan {
                     token,
@@ -1250,7 +1255,9 @@ impl Service {
                 if !plan.acts() {
                     return Err(Error::Malformed);
                 }
-                if !journal_room(self.end + mbos_model::RESERVED, room) {
+                if !journal_room(self.end + mbos_model::RESERVED, room)
+                    || !self.store.affords(plan.cost)
+                {
                     return Err(Error::Exhausted);
                 }
                 let (records, size) = (bundle::records(p, bytes), bytes.len());

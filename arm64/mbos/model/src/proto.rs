@@ -443,6 +443,8 @@ pub struct PlanItem {
     /// Its place in the plan, from 1.
     pub at: u64,
     pub baseline: bool,
+    /// The document here belongs to someone else.
+    pub theirs: bool,
     pub name: String,
     pub verdict: Verdict,
 }
@@ -1516,7 +1518,9 @@ impl Reply {
                     .u64(*next)
                     .u32(items.len() as u32);
                 for i in items {
-                    w.u64(i.at).u8(i.baseline as u8).str(&i.name);
+                    w.u64(i.at)
+                        .u8(i.baseline as u8 | (i.theirs as u8) << 1)
+                        .str(&i.name);
                     i.verdict.encode(&mut w);
                 }
             }
@@ -2036,13 +2040,14 @@ impl Reply {
                 }
                 let mut items = Vec::with_capacity(n);
                 for _ in 0..n {
+                    let (at, flags) = (r.u64()?, r.u8()?);
+                    if flags > 3 {
+                        return Err(Error::Malformed);
+                    }
                     items.push(PlanItem {
-                        at: r.u64()?,
-                        baseline: match r.u8()? {
-                            0 => false,
-                            1 => true,
-                            _ => return Err(Error::Malformed),
-                        },
+                        at,
+                        baseline: flags & 1 != 0,
+                        theirs: flags & 2 != 0,
                         name: r.str(MAX_NAME)?,
                         verdict: Verdict::decode(&mut r)?,
                     });
@@ -3035,6 +3040,7 @@ mod semantic_wire_tests {
                 .map(|(verdict, at)| PlanItem {
                     at,
                     baseline: at % 2 == 0,
+                    theirs: at % 3 == 0,
                     name: "X".into(),
                     verdict,
                 })

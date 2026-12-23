@@ -200,6 +200,10 @@ fn quoted(s: &str) -> String {
 
 /// What an import does, in words, the important first; the last line says what stays out.
 pub fn import(items: &[PlanItem]) -> String {
+    let whose = |i: &PlanItem| match i.theirs {
+        true => " of another person's document: they will read it",
+        false => "",
+    };
     let mut out = String::new();
     let mut section = |title: &str, line: &dyn Fn(&PlanItem) -> Option<String>| {
         let lines: Vec<String> = items
@@ -245,12 +249,12 @@ pub fn import(items: &[PlanItem]) -> String {
     section(
         "Proposed: they require approval here",
         &|i| match i.verdict {
-            Verdict::Propose { from } => Some(format!(": on revision {from}")),
+            Verdict::Propose { from } => Some(format!(": on revision {from}{}", whose(i))),
             _ => None,
         },
     );
     section("Updated", &|i| match i.verdict {
-        Verdict::Update { from, to } => Some(format!(": revision {from} -> {to}")),
+        Verdict::Update { from, to } => Some(format!(": revision {from} -> {to}{}", whose(i))),
         _ => None,
     });
     section("Created, private to you", &|i| {
@@ -275,6 +279,7 @@ pub fn audit(lines: &[AuditLine], when: &dyn Fn(u64) -> String) -> String {
             What::Refused => "refused by",
             What::Withdrawn => "withdrawn by",
             What::Stale => "out of date after a change by",
+            What::Started => "begun by",
             What::Done => "carried out by",
         };
         let agent = match (l.what, l.agent.is_empty()) {
@@ -655,6 +660,7 @@ mod tests {
         let item = |name: &str, verdict| PlanItem {
             at: 1,
             baseline: name == "B",
+            theirs: name == "U",
             name: name.into(),
             verdict,
         };
@@ -671,7 +677,8 @@ mod tests {
             at("\u{201c}X\u{201d}: different after revision 2") < at("Not imported (1)")
                 && at("Baseline \u{201c}B\u{201d}: it needs")
                     < at("\u{201c}G\u{201d}: on revision 4")
-                && at("revision 1 -> 3") < at("Created, private to you (1)")
+                && at("revision 1 -> 3 of another person's document")
+                    < at("Created, private to you (1)")
                 && at("\u{201c}New\u{201d}") < at("the same is here")
         );
     }

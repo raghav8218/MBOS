@@ -122,6 +122,7 @@ pub fn check_disk(
                 What::Approved,
                 What::Proposed,
                 What::Approved,
+                What::Started,
                 What::Done,
             ],
         || format!("journal: audit of the agent's work: {steps:?}"),
@@ -134,8 +135,8 @@ pub fn check_disk(
             && done.is_some_and(|(_, e)| e.state == State::Done && e.to == "fornitore"),
         || format!("journal: agents {:?}, effects {:?}", s.agents, s.effects),
     );
-    let key = done.and_then(|(n, _)| mbos_model::agent::key(s, *n));
-    let name: String = key.iter().flatten().map(|b| format!("{b:02x}")).collect();
+    let key = done.map(|(_, e)| e.key).unwrap_or_default();
+    let name: String = key.iter().map(|b| format!("{b:02x}")).collect();
     let sent = fs.read_file(&format!("/home/Outbox/{name}.txt"));
     let sent = sent.ok().and_then(|b| String::from_utf8(b).ok());
     r.check(

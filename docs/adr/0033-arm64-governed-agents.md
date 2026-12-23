@@ -24,19 +24,24 @@ Status: accepted (arm64-native). OS13, core of v0.5. Builds on ADR-0030 and ADR-
    document that does not require approval any person who may change it decides, the
    agent's own person included. On one that does, the agent counts as its person: another
    one decides. Links the agent could not see are kept and shown to the person who decides.
-   A direct change of the document makes the proposals on it out of date.
+   A direct change of the document's content, or of the same name, collection or trash state,
+   makes the proposals of it out of date. A person's agents have at most 8 waiting together,
+   beside the person's own.
 5. **Effects outside.** Instead of a change an agent may propose to send a message to a named
    receiver about a document at its present revision. Approval records it and changes no
-   document. Then Approvals carries it out: `TakeEffect` gives a key that is the same for
-   every try and different in every installation; the receiver does nothing for a key it has
-   had; `EffectDone` records it. An interruption at any point leads to another try with the
-   same key when Approvals starts again. If the document has changed since the approval,
-   `TakeEffect` records that it is out of date and nothing is ever sent. Only the approval
-   channel (ADR-0031) can do this.
+   document. Then Approvals carries it out: `TakeEffect` records that it began and gives a
+   key; the receiver does nothing for a key it has had; `EffectDone` records it. The key is
+   the same for every try and, being a digest of the journal head it was approved on, is not
+   given again after a backup is restored. An interruption at any point leads to another try
+   with the same key when Approvals is next opened by a person who may change the document,
+   also if the document has changed meanwhile: what may have been sent is never recorded as
+   not sent. If the document changed after the approval and before the beginning, it is
+   recorded as out of date and nothing is ever sent. Only the approval channel (ADR-0031)
+   can do this.
 6. **The receiver is simulated:** files in `/data/home/Outbox`, one for each key. No network,
    account or credential is involved, here or in the tests.
 7. **Audit.** Every step of every proposal (proposed, approved, refused, withdrawn, out of
-   date, carried out; by whom, through which agent, when and why) is a view of the journal.
+   date, begun, carried out; by whom, through which agent, when and why) is a view of the journal.
    Approvals shows it when nothing is chosen, to those who may change the document.
 8. **The agent so far is a script.** `/bin/scribe` proposes a summary field and, when a field
    names a receiver, to send it. It is started from **Agent grants** (`/bin/agents`).
@@ -50,6 +55,11 @@ Status: accepted (arm64-native). OS13, core of v0.5. Builds on ADR-0030 and ADR-
 - An effect in progress when the document changes is not called back.
 - What an agent tried and was refused by its channel is not in the audit, only what became a
   proposal.
+- Reviewed independently before it was merged. Found and fixed: an effect sent and then
+  recorded as never sent; one key for two effects around a restored backup; a proposed name
+  replacing the one a person had just given; an ended agent still staging content; agents of
+  two persons filling every place for proposals; effects nobody could finish once their
+  approver lost access.
 - Of v0.5 this has the capability-scoped channel, durable proposals and effects, refusal of
   stale approvals and idempotent simulated effects. It does not have a live AI client, a
   live fixture, evaluation of mixed-format import or measures of review quality.

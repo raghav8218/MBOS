@@ -242,11 +242,11 @@ pub enum Change {
         seen: [u8; 32],
         affects: u32,
     },
-    /// The approved effect of `proposal` was carried out (`done`), or its document had
-    /// changed and it never will be.
+    /// The approved effect of `proposal` began, was carried out, or its document had changed
+    /// and it never will be.
     Outcome {
         proposal: u64,
-        done: bool,
+        state: State,
     },
     /// This installation's random identity, recorded once by [`crate::SYSTEM`] (ADR-0032).
     Instance {
@@ -624,7 +624,7 @@ impl Record {
                 candidate.encode(&mut w);
                 &mut w
             }
-            Change::Outcome { proposal, done } => w.u8(OUTCOME).u64(*proposal).u8(*done as u8),
+            Change::Outcome { proposal, state } => w.u8(OUTCOME).u64(*proposal).u8(*state as u8),
         };
         w.0
     }
@@ -786,7 +786,7 @@ impl Record {
             },
             OUTCOME => Change::Outcome {
                 proposal: r.u64()?,
-                done: flag(r.u8()?)?,
+                state: State::decode(r.u8()?)?,
             },
             _ => return Err(Error::Malformed),
         };
@@ -1253,6 +1253,12 @@ impl Store {
         Ok(())
     }
 
+    /// Whether an import of `cost` fits what the service may hold.
+    pub fn affords(&self, cost: usize) -> bool {
+        let most = MAX_PROJECTED_BYTES - crate::RESERVED as usize;
+        self.projected_bytes + cost + 1024 + 2 * MAX_NAME <= most
+    }
+
     /// The checks of the person and share records (ADR-0027); `by` is the record's principal.
     fn check_acl(&self, by: u32, change: &Change) -> Result<(), Error> {
         let acl = &self.acl;
@@ -1562,19 +1568,27 @@ impl Store {
                 let g = &self.governance;
                 let freed = self.replaced(*agent, *id, candidate).is_some() as usize;
                 let waiting = g.pending.values().filter(|p| p.agent == *agent).count();
+                let mine = g.pending.values().filter(|p| p.agent != 0 && p.by == by);
                 if waiting - freed >= agent::MAX_WAITING
+                    || mine.count() - freed >= governance::MAX_PER_PERSON
                     || g.pending.len() - freed >= governance::MAX_PENDING
                 {
                     return Err(Error::Exhausted);
                 }
             }
-            Change::Outcome { proposal, done } => {
+            Change::Outcome { proposal, state } => {
                 let e = self.effects.get(proposal).ok_or(Error::NotFound)?;
                 if !self.allowed(by, e.id, true) {
                     return Err(Error::Denied);
                 }
                 let stale = self.get(e.id).is_none_or(|o| o.revision() != e.base);
-                if e.state != State::Approved || (!done && !stale) {
+                let ok = match (e.state, state) {
+                    (State::Approved, State::Started) => !stale,
+                    (State::Approved, State::Stale) => stale,
+                    (State::Started, State::Done) => true,
+                    _ => false,
+                };
+                if !ok {
                     return Err(Error::Malformed);
                 }
             }
@@ -2108,6 +2122,7 @@ impl Store {
                 (id, o.revision())
             }
             Change::Set { id, field } => {
+                self.drop_set(id, &field, by, time);
                 let o = self.objects.get_mut(&id).ok_or(Error::NotFound)?;
                 match field {
                     Field::Name(n) => {
@@ -2275,6 +2290,7 @@ impl Store {
                         approver: by,
                         to,
                         message,
+                        key: agent::key(&baseline, proposal),
                         state: State::Approved,
                     };
                     self.effects.insert(proposal, effect);
@@ -2354,16 +2370,20 @@ impl Store {
                 );
                 (id, number)
             }
-            Change::Outcome { proposal, done } => {
+            Change::Outcome { proposal, state } => {
                 let e = self.effects.get_mut(&proposal).ok_or(Error::NotFound)?;
-                e.state = if done { State::Done } else { State::Stale };
+                e.state = state;
                 let (id, number, agent) = (e.id, e.number, e.agent);
                 self.step(
                     id,
                     Step {
                         time,
                         number,
-                        what: if done { What::Done } else { What::Stale },
+                        what: match state {
+                            State::Started => What::Started,
+                            State::Done => What::Done,
+                            _ => What::Stale,
+                        },
                         who: by,
                         agent,
                         reason: String::new(),

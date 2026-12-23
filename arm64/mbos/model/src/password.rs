@@ -42,10 +42,14 @@ pub fn derive(password: &[u8], salt: &[u8; 16], iterations: u32) -> [u8; 32] {
     out
 }
 
-/// Whether `password` matches the stored hash; the comparison is constant time.
+/// Whether a derived hash is the stored one, in constant time.
+pub fn same(derived: &[u8; 32], stored: &[u8; 32]) -> bool {
+    ct::eq_bytes(derived, stored).into_bool()
+}
+
+/// Whether `password` matches the stored hash.
 pub fn verify(password: &[u8], salt: &[u8; 16], iterations: u32, hash: &[u8; 32]) -> bool {
-    let got = derive(password, salt, iterations);
-    ct::eq_bytes(&got, hash).into_bool()
+    same(&derive(password, salt, iterations), hash)
 }
 
 /// Whether a new password is acceptable (length only; no composition rules).

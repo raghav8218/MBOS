@@ -20,6 +20,7 @@
 //! * `persons-again` (after a reboot on that disk): the same accounts, shares and delay.
 //! * `baselines`…: named baselines (ADR-0029), see [`baselines`].
 //! * `proposals`…: whole-object proposals and hostile clients (ADR-0030), see [`proposals`].
+//! * `hardening`: residuals closed by ADR-0031, see [`hardening`].
 //! * `worker` (internal): one concurrent writer, the client channel as its only handle.
 
 #![no_std]
@@ -28,6 +29,7 @@
 extern crate alloc;
 
 mod baselines;
+mod hardening;
 mod proposals;
 
 use alloc::format;
@@ -344,6 +346,7 @@ fn malformed(t: &mut T, h: vibe_rt::Handle) {
         principal: 1,
         write: true,
         backup: true,
+        approve: true,
     }
     .encode();
     t.check(
@@ -2294,9 +2297,9 @@ fn persons_again(t: &mut T, ctl: &Control) {
 /// "Contratto", Bruno may edit it, Carla read it.
 fn persons_governance(t: &mut T, ctl: &Control) {
     const CARLA: u32 = BRUNO + 1;
-    let mut a = Client::from_handle(ctl.bind(ANNA, true).unwrap());
-    let mut b = Client::from_handle(ctl.bind(BRUNO, true).unwrap());
-    let mut c = Client::from_handle(ctl.bind(CARLA, true).unwrap());
+    let mut a = Client::from_handle(ctl.bind_approver(ANNA).unwrap());
+    let mut b = Client::from_handle(ctl.bind_approver(BRUNO).unwrap());
+    let mut c = Client::from_handle(ctl.bind_approver(CARLA).unwrap());
     let Ok((id, _)) = a.create("Contratto", "v1") else {
         t.check(false, "Anna creates Contratto");
         return;
@@ -2409,7 +2412,7 @@ fn persons_governance(t: &mut T, ctl: &Control) {
 }
 
 fn persons_governance_again(t: &mut T, ctl: &Control) {
-    let mut a = Client::from_handle(ctl.bind(ANNA, true).unwrap());
+    let mut a = Client::from_handle(ctl.bind_approver(ANNA).unwrap());
     let Some((id, _)) = find(&mut a, "Contratto") else {
         t.check(false, "Contratto after reboot");
         return;
@@ -2462,6 +2465,7 @@ fn main() -> i32 {
         "proposals" => proposals::proposals(&mut t, &ctl),
         "proposals-hammer" => proposals::hammer(&ctl),
         "proposals-verify" => proposals::verify(&mut t, &ctl),
+        "hardening" => hardening::hardening(&mut t, &ctl),
         "baselines" => baselines::baselines(&mut t, &ctl),
         "baselines-again" => baselines::baselines_again(&mut t, &ctl),
         "baselines-hammer" => baselines::hammer(&ctl),

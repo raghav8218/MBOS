@@ -1,0 +1,132 @@
+diff --git a/assets/etc/apps.conf b/assets/etc/apps.conf
+index fdfbf7e..e53488f 100644
+--- a/assets/etc/apps.conf
++++ b/assets/etc/apps.conf
+@@ -13,7 +13,9 @@
+ # a backup (MBOS patch); login = ends the person's session, then starts the command with a
+ # login channel to the model service (MBOS patch, ADR-0027); session = with model, needs a
+ # logged-in person: launched while no one is logged in, it starts the first login entry,
+-# then the app once someone has logged in (other model apps start without the model).
++# then the app once someone has logged in (other model apps start without the model);
++# approve = with model, may decide other persons' proposals: for the system's own Approvals
++# and nothing else (MBOS patch, ADR-0031).
+ Documents, file-text, /bin/objects, model backup session
+ About MBOS, info, /bin/about
+ Widgets, grid, /bin/widgets
+@@ -25,5 +27,5 @@ Calculator, calculator, /bin/calc
+ System Monitor, cpu, /bin/monitor, process
+ Settings, settings, /bin/settings, network services
+ People, user, /bin/login people, model session
+-Approvals, check, /bin/review, model session
++Approvals, check, /bin/review, model session approve
+ Log out, lock, /bin/login, login
+diff --git a/libs/wm/src/apps.rs b/libs/wm/src/apps.rs
+index 650c71b..5c3d714 100644
+--- a/libs/wm/src/apps.rs
++++ b/libs/wm/src/apps.rs
+@@ -44,6 +44,9 @@ pub mod caps {
+     /// `session` (MBOS patch, with `model`): the app needs a logged-in person; launched with
+     /// no session, the compositor starts the `login` entry first and the app after it.
+     pub const SESSION: u32 = 128;
++    /// `approve` (MBOS patch, ADR-0031, with `model`): the model channel may decide other
++    /// persons' proposals (`mbos_client::Control::bind_approver`). Not combined with `backup`.
++    pub const APPROVE: u32 = 256;
+ 
+     /// The flag of a capability name.
+     pub fn from_name(name: &str) -> Option<u32> {
+@@ -56,6 +59,7 @@ pub mod caps {
+             "backup" => Some(BACKUP),
+             "login" => Some(LOGIN),
+             "session" => Some(SESSION),
++            "approve" => Some(APPROVE),
+             _ => None,
+         }
+     }
+@@ -206,7 +210,7 @@ mod tests {
+                 ("/bin/objects", caps::MODEL | caps::BACKUP | caps::SESSION),
+                 ("/bin/editor", caps::MODEL),
+                 ("/bin/login people", caps::MODEL | caps::SESSION),
+-                ("/bin/review", caps::MODEL | caps::SESSION)
++                ("/bin/review", caps::MODEL | caps::SESSION | caps::APPROVE)
+             ]
+         );
+         assert_eq!(caps::from_name("model"), Some(caps::MODEL));
+diff --git a/user/compositor/src/main.rs b/user/compositor/src/main.rs
+index 2e24c67..7f28520 100644
+--- a/user/compositor/src/main.rs
++++ b/user/compositor/src/main.rs
+@@ -1012,7 +1012,9 @@ impl Compositor {
+         if g.caps & options::caps::MODEL != 0
+             && let Some(person) = self.person
+             && let Some(h) = self.model.as_ref().and_then(|m| {
+-                if g.caps & options::caps::BACKUP != 0 {
++                if g.caps & options::caps::APPROVE != 0 {
++                    m.bind_approver(person).ok()
++                } else if g.caps & options::caps::BACKUP != 0 {
+                     m.bind_backup(person).ok()
+                 } else {
+                     m.bind(person, true).ok()
+@@ -1047,6 +1049,7 @@ impl Compositor {
+             for c in &mut self.clients {
+                 c.dead = true;
+             }
++            self.end_programs();
+         }
+         match m.bind_login() {
+             Ok((login, notices)) => {
+@@ -1057,6 +1060,55 @@ impl Compositor {
+         }
+     }
+ 
++    /// MBOS patch (ADR-0031): ends every program of the session: all that this compositor
++    /// started, directly or through others, with or without a window. A program whose parent
++    /// is gone cannot be placed and is ended too; init, its services and what they run (the
++    /// console, sshd) stay. Repeated while new ones appear, a few times at most.
++    fn end_programs(&self) {
++        use vibe_rt::process::Process;
++        let Some(root) = &self.root else {
++            println!("compositor: no root resource, programs of the session keep running");
++            return;
++        };
++        let me = process::pid();
++        let mut ended = 0;
++        for _ in 0..8 {
++            let Ok(all) = vibe_rt::sysinfo::processes() else {
++                break;
++            };
++            let live = |p: &&vibe_rt::abi::ProcInfo| p.state != vibe_rt::abi::state::EXITED;
++            // The chain of parents from `pid` up to init, which has none.
++            let of_the_system = |mut pid: u64| {
++                for _ in 0..all.len() {
++                    match all.iter().find(|p| p.pid == pid) {
++                        Some(p) if p.parent == 0 => return true,
++                        Some(p) if p.parent == me => return false,
++                        Some(p) => pid = p.parent,
++                        None => return false,
++                    }
++                }
++                false
++            };
++            let mut found = 0;
++            for p in all.iter().filter(live) {
++                if p.pid != me && !of_the_system(p.pid) {
++                    found += 1;
++                    if let Ok(h) = Process::open(root, p.pid, vibe_rt::abi::rights::MANAGE)
++                        && h.kill().is_ok()
++                    {
++                        ended += 1;
++                    }
++                }
++            }
++            if found == 0 {
++                println!("compositor: ended {} programs of the session, 0 left", ended);
++                return;
++            }
++            vibe_rt::time::sleep(vibe_rt::time::Duration::from_millis(5));
++        }
++        println!("compositor: ended {} programs of the session, some may be left", ended);
++    }
++
+     /// Reads the model service's login notice: `model` apps are now bound to that person.
+     fn session_notice(&mut self) {
+         let Some(n) = &self.notices else { return };

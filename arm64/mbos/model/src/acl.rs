@@ -27,6 +27,8 @@ pub struct Account {
     pub name: String,
     pub admin: bool,
     pub enabled: bool,
+    /// The administrator who disabled it.
+    pub disabled_by: Option<u32>,
     pub salt: [u8; 16],
     pub iterations: u32,
     pub hash: [u8; 32],
@@ -42,6 +44,15 @@ pub struct Acl {
     pub failures: u32,
     /// The highest principal any record carried or named.
     pub max_principal: u32,
+}
+
+/// How long (ns) the next try waits after `failures` consecutive wrong passwords.
+pub fn delay(failures: u32) -> u64 {
+    if failures < FREE_FAILURES {
+        return 0;
+    }
+    let steps = (failures - FREE_FAILURES).min(5);
+    (DELAY_NS << steps).min(MAX_DELAY_NS)
 }
 
 /// A displayable person name: 1..=[`MAX_PERSON`] bytes, no control characters, no
@@ -100,12 +111,7 @@ impl Acl {
     /// its own monotonic clock from that failure (or from its start, after a restart): wall
     /// clock times are not used, so no clock, or one that jumps, cannot lock anyone out.
     pub fn login_delay(&self) -> u64 {
-        let n = self.failures;
-        if n < FREE_FAILURES {
-            return 0;
-        }
-        let steps = (n - FREE_FAILURES).min(5);
-        (DELAY_NS << steps).min(MAX_DELAY_NS)
+        delay(self.failures)
     }
 
     pub fn enabled_admins(&self) -> usize {

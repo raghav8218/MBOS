@@ -214,6 +214,13 @@ phase("baselines")
 phase("baselines-again")
 cuts("baselines", "baseline", [2, 5])
 
+# Hardening (ADR-0031) on a disk of its own: it fills the login delay and makes hundreds of
+# documents.
+img = os.path.join(out, "hardening-disk.img")
+if os.path.exists(img):
+    os.remove(img)
+phase("hardening")
+
 if failures:
     print(f"MBOS MODEL ACCEPTANCE FAIL ({len(failures)})")
     sys.exit(1)

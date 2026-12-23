@@ -1364,12 +1364,14 @@ impl Store {
                     return Err(Error::Malformed);
                 }
                 // On: the owner, when someone else can approve. Off directly: only when no
-                // one else can, by a remaining approver (the owner may be disabled).
+                // one else can, by a remaining approver (the owner may be disabled), and
+                // never by who made it so by disabling another approver (ADR-0031): they
+                // need someone else to approve it.
                 let approvers = self.approvers(*id);
                 let allowed = if *on {
                     by == owner && approvers >= 2
                 } else {
-                    approvers < 2 && writer(*id)
+                    approvers < 2 && writer(*id) && !self.disabled_an_approver(by, *id)
                 };
                 if !allowed {
                     return Err(Error::Denied);
@@ -1505,6 +1507,14 @@ impl Store {
             .filter(|((i, p), edit)| *i == id && **edit && enabled(p))
             .map(|((_, p), _)| *p);
         owner.chain(edits).count()
+    }
+
+    /// Whether `by` disabled the account of someone who could approve changes of `id`.
+    fn disabled_an_approver(&self, by: u32, id: u64) -> bool {
+        self.acl.accounts.iter().any(|(&p, a)| {
+            a.disabled_by == Some(by)
+                && (self.owner(id) == Some(p) || self.acl.shares.get(&(id, p)) == Some(&true))
+        })
     }
 
     /// The projection budget spent so far (tests).
@@ -1786,6 +1796,7 @@ impl Store {
                         name,
                         admin,
                         enabled: true,
+                        disabled_by: None,
                         salt,
                         iterations,
                         hash,
@@ -1808,8 +1819,10 @@ impl Store {
                 (0, 0)
             }
             Change::Disable { principal } => {
+                let by = rec.principal;
                 if let Some(a) = self.acl.accounts.get_mut(&principal) {
                     a.enabled = false;
+                    a.disabled_by = Some(by);
                 }
                 (0, 0)
             }

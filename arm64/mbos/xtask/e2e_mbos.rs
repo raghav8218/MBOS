@@ -365,6 +365,8 @@ fn disk(out: &Path) -> PathBuf {
 /// The person the desktop tests log in as (ADR-0027): the first account, the administrator.
 const LOGIN_NAME: &str = "Tester";
 const PASSWORD: &str = "tester-password";
+/// Where a program left running by the first person keeps writing the time.
+const ALIVE: &str = "/alive";
 /// Records each boot's login adds; the first boot also creates the account.
 const LOGIN_RECORDS: u64 = 1;
 const ACCOUNT_RECORDS: u64 = 1;
@@ -431,10 +433,20 @@ fn persons(s: &mut Session, r: &mut Report, out: &Path) -> Result<(), String> {
     s.type_text("Tester private")?;
     s.chord(&["ret"])?;
     wait(s, r, "\"Tester private\"");
+    // A program without a window, started from a terminal: it must not outlive the session.
+    launch(s, "term")?;
+    wait(s, r, "compositor: launched /bin/terminal");
+    sleep(2500);
+    s.type_text(&format!(
+        "sh -c 'while true; do date +%s > /data{ALIVE}; sleep 1; done' &"
+    ))?;
+    s.chord(&["ret"])?;
+    sleep(3000);
     let mark = s.position();
     sign_in_as(s, "Bruno", "bruno-password", false, 1001)?;
     s.rewind(mark);
     wait(s, r, "compositor: session of 1000 ended");
+    wait(s, r, "programs of the session, 0 left");
     launch(s, "docu")?;
     wait(s, r, "objects: window shown");
     new_window(s, "Documents", &[])?;
@@ -1935,7 +1947,21 @@ pub fn run(rest: &[String], quiet: bool, out: &Path) -> Result<(Report, usize), 
     finish(s, out, "persons", &mut bad);
     res?;
     let mut fs = vibe_fs::host::open_image(&img, true)?;
-    baselines::check_journal(&replay_journal(&mut fs)?, &mut r);
+    let rp = replay_journal(&mut fs)?;
+    baselines::check_journal(&rp, &mut r);
+    // It wrote while its person was logged in, and stopped with the session (ADR-0031):
+    // Bruno's first revision is well after it.
+    let last = fs
+        .read_file(ALIVE)
+        .ok()
+        .and_then(|b| String::from_utf8(b).ok()?.trim().parse::<u64>().ok());
+    let bruno = rp
+        .store
+        .get(GUIDE + 2)
+        .and_then(|o| o.at(2)?.stamp.as_ref().map(|t| t.time / 1_000_000_000));
+    r.check(last.zip(bruno).is_some_and(|(l, b)| l + 5 < b), || {
+        format!("a program of the first session: last alive {last:?}, second revision {bruno:?}")
+    });
     Ok((r, bad))
 }
 

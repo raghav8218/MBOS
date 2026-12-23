@@ -40,10 +40,10 @@ launcher grant, Editor object mode, xtask phase) and MBOS's own sources from
 |---|---|
 | `mbos/model` | `mbos-model`, portable `no_std` engine: identities, immutable revisions, restore, authorization (`src/capability.rs`), journal framing and recovery, wire protocol. Host-tested; linked unchanged into the guest. |
 | `mbos/client` | `mbos-client`: the launcher control channel (bind/revoke principals) and the app client (requests, delegation, change notices). |
-| `mbos/user/modeld` | `/bin/modeld`, the single authoritative service; the only holder of `MODEL_STORE`. |
+| `mbos/user/modeld` | `/bin/modeld`, the single authoritative service; the only holder of `MODEL_STORE`. Password hashes run on a thread of their own (`hasher.rs`, ADR-0031). |
 | `mbos/user/objects` | `/bin/objects`, "Documents" in the launcher: list, create, history, restore, open in the Editor. |
 | `mbos/user/baselines` | `/bin/baselines`, opened from Documents: named baselines, their contents, comparison and restore (ADR-0029). |
-| `mbos/user/review` | `/bin/review`, "Approvals" in the launcher: what waits for this person, the whole change, approve or refuse (ADR-0030). |
+| `mbos/user/review` | `/bin/review`, "Approvals" in the launcher: what waits for this person, the whole change, approve or refuse (ADR-0030); the only app with the `approve` capability in `apps.conf` (ADR-0031). |
 | `mbos/user/mbos-test` | `/bin/mbos-test`, guest acceptance driven by `arm64/model-test.py`. |
 | `mbos/xtask/e2e_mbos.rs` | `cargo xtask e2e --only mbos`, the graphical vertical slice. |
 

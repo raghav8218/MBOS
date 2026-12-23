@@ -93,9 +93,9 @@ stale or partial approval was found, and nothing in `DelegateRead`. Findings and
 
 - Properties, types and files of a governed object are no longer frozen, and the 400-character
   excerpt and the 48 KiB review limit of ADR-0028 are gone.
-- Residual: approval is not yet a trusted path (any app with the approver's broad write
-  channel can approve) and an administrator who owns the object can still end governance by
-  disabling the other approver: both are ADR-0031's; two approvers' edits of the same revision
+- That any app with the approver's broad write channel could approve, and an administrator
+  end governance by disabling the other approver, was closed by ADR-0031.
+- Residual: two approvers' edits of the same revision
   still exclude each other (approving one drops the other); a proposal does not say that a
   hidden dependant exists; restoring an old revision that holds a link the person may not
   see is refused, which tells them so; letters of different scripts that look alike are not

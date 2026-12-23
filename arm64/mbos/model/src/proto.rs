@@ -1633,10 +1633,12 @@ impl Reply {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Control {
     /// `backup`: may also take a backup of the whole journal and restore one (with `write`).
+    /// `approve`: may decide other persons' proposals (with `write`; ADR-0031).
     Bind {
         principal: u32,
         write: bool,
         backup: bool,
+        approve: bool,
     },
     /// Ends the principal's access: its sessions fail on their next request.
     Revoke { principal: u32 },
@@ -1656,10 +1658,11 @@ impl Control {
                 principal,
                 write,
                 backup,
+                approve,
             } => w
                 .u8(1)
                 .u32(*principal)
-                .u8(*write as u8 | (*backup as u8) << 1),
+                .u8(*write as u8 | (*backup as u8) << 1 | (*approve as u8) << 2),
             Control::Revoke { principal } => w.u8(2).u32(*principal),
             Control::BindLogin => w.u8(4),
             Control::Logout { principal } => w.u8(5).u32(*principal),
@@ -1672,17 +1675,19 @@ impl Control {
         let c = match r.u8()? {
             1 => {
                 let principal = r.u32()?;
-                // Backup without write is not a grant anyone is given.
-                let (write, backup) = match r.u8()? {
-                    0 => (false, false),
-                    1 => (true, false),
-                    3 => (true, true),
+                // Backup or approval without write, or both, is not a grant anyone is given.
+                let (write, backup, approve) = match r.u8()? {
+                    0 => (false, false, false),
+                    1 => (true, false, false),
+                    3 => (true, true, false),
+                    5 => (true, false, true),
                     _ => return Err(Error::Malformed),
                 };
                 Control::Bind {
                     principal,
                     write,
                     backup,
+                    approve,
                 }
             }
             2 => Control::Revoke {
@@ -1858,16 +1863,25 @@ mod tests {
                 principal: 1000,
                 write: true,
                 backup: false,
+                approve: false,
             },
             Control::Bind {
                 principal: 1000,
                 write: true,
                 backup: true,
+                approve: false,
+            },
+            Control::Bind {
+                principal: 1000,
+                write: true,
+                backup: false,
+                approve: true,
             },
             Control::Bind {
                 principal: 7,
                 write: false,
                 backup: false,
+                approve: false,
             },
             Control::Revoke { principal: 7 },
         ] {
@@ -1877,6 +1891,7 @@ mod tests {
             &[1u8, 0, 0, 0, 0, 1][..],
             &[1, 1, 0, 0, 0, 2],
             &[1, 1, 0, 0, 0, 4],
+            &[1, 1, 0, 0, 0, 7],
             &[2, 0, 0, 0, 0],
             &[2, 1, 0, 0, 0, 0],
             &[1, 1, 0, 0, 0, 1],

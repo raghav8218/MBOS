@@ -43,14 +43,15 @@ use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use mbos_model::agent::{Effect, State};
 use mbos_model::baseline::{self, Side};
 use mbos_model::capability::{Grant, Operation};
 use mbos_model::governance::{Candidate, Content, Draft, Proposal};
 use mbos_model::journal::{self, Digest};
 use mbos_model::proto::{
-    AsOfLink, BaselineInfo, BaselineObject, CHUNK, Control, Entry, LoginReply, LoginRequest,
-    MAX_ENTRIES, Pending, PlanItem, Reply, Request, RevInfo, Review, SessionNotice, Staged,
-    difference_size, fit, fit_history, object_size, page, part,
+    AgentInfo, AsOfLink, AuditLine, BaselineInfo, BaselineObject, CHUNK, Control, EffectInfo,
+    Entry, LoginReply, LoginRequest, MAX_ENTRIES, Pending, PlanItem, Reply, Request, RevInfo,
+    Review, SessionNotice, Staged, difference_size, fit, fit_history, object_size, page, part,
 };
 use mbos_model::semantic::{Properties, Value};
 use mbos_model::store::{Change, Field, Record, Store};
@@ -114,6 +115,9 @@ struct Who {
     /// None for launcher-bound channels, unrestricted legacy delegated channels and read-only
     /// delegated channels (`DelegateRead`).
     object: Option<u64>,
+    /// The channel of an agent (ADR-0033): it reads what its grant names and proposes
+    /// (`AgentPropose`), nothing else, whatever the person it acts for may do.
+    agent: Option<u32>,
 }
 
 struct Conn {
@@ -496,6 +500,11 @@ impl Service {
         if who.object.is_some_and(|allowed| allowed != id) {
             return false;
         }
+        if let Some(a) = who.agent
+            && (op != Operation::Read || !self.store.agent_can(a, id, false))
+        {
+            return false;
+        }
         let session = who.session;
         let Some(g) = self.grants.get(&session.principal) else {
             return false;
@@ -538,6 +547,7 @@ impl Service {
     /// person's object): such links are left out of replies rather than refusing the view.
     fn private(&self, who: Who, id: u64) -> bool {
         !self.store.can(who.session.principal, id, false)
+            || (who.agent.is_some() && !self.may(who, id, Operation::Read))
     }
 
     /// The current links of `id` that `who` cannot see and `given` does not name (C3: an
@@ -602,6 +612,9 @@ impl Service {
             return Err(Error::Conflict);
         }
         let (bytes, head) = journal::frame(&self.head, &rec);
+        if !journal::fits(&bytes) {
+            return Err(Error::Malformed);
+        }
         if !journal_room(self.end + rec.leaves_free(), bytes.len()) {
             println!("modeld: the journal is full ({} bytes); refused", self.end);
             return Err(Error::Exhausted);
@@ -676,6 +689,25 @@ impl Service {
         if !self.live(s) {
             return Err(Error::Denied);
         }
+        // An agent's requests are few, and named one by one.
+        if s.agent.is_some()
+            && !matches!(
+                req,
+                Request::List
+                    | Request::Search { .. }
+                    | Request::Read { .. }
+                    | Request::ReadBytes { .. }
+                    | Request::ReadProperties { .. }
+                    | Request::ReadSchema { .. }
+                    | Request::History { .. }
+                    | Request::Trace { .. }
+                    | Request::Impact { .. }
+                    | Request::AppendBytes { .. }
+                    | Request::AgentPropose { .. }
+            )
+        {
+            return Err(Error::Denied);
+        }
         let req = match req {
             Request::Note { source, reason } => {
                 if !self.writer(s) {
@@ -742,12 +774,7 @@ impl Service {
                 mut draft,
                 content,
             } => {
-                draft.content = match content {
-                    Staged::None if parts.is_empty() => None,
-                    Staged::None => return Err(Error::Malformed),
-                    Staged::Text => Some(Content::Text(whole(parts, "")?)),
-                    Staged::File => Some(Content::Bytes(parts)),
-                };
+                draft.content = staged_content(content, parts)?;
                 let hidden = draft.properties.as_ref();
                 let hidden = hidden.map(|p| self.hidden_links(s, id, p));
                 let change = Change::ProposeObject {
@@ -759,6 +786,25 @@ impl Service {
                 };
                 let change = self.checked(s, id, change, hidden.unwrap_or_default())?;
                 return self.record(s, change);
+            }
+            Request::AgentPropose {
+                id,
+                base,
+                mut draft,
+                content,
+                effect,
+                reason,
+                preview,
+            } => {
+                draft.content = staged_content(content, parts)?;
+                let candidate = match effect {
+                    None => Candidate::Edit(draft),
+                    Some((to, message)) if draft == Draft::default() => {
+                        Candidate::Effect { to, message }
+                    }
+                    Some(_) => return Err(Error::Malformed),
+                };
+                return self.agent_proposes(s, id, base, candidate, reason, preview);
             }
             other => other,
         };
@@ -780,9 +826,15 @@ impl Service {
         principal_staged: usize,
     ) -> Result<Reply, Error> {
         let text = data;
-        if !self.writer(s) {
+        let agent = s.agent.map(|n| self.store.agents.get(&n));
+        if match agent {
+            Some(a) => a.is_none_or(|a| a.ended),
+            None => !self.writer(s),
+        } {
             return Err(Error::Denied);
         }
+        // Their agents leave a person room for the largest text.
+        let most = MAX_PRINCIPAL_DRAFTS - if agent.is_some() { MAX_TEXT } else { 0 };
         if offset == 0 {
             parts.clear();
         } else if offset as usize != parts.len() {
@@ -796,7 +848,7 @@ impl Service {
             return Err(Error::Malformed);
         }
         if others + parts.len() + text.len() > MAX_DRAFTS
-            || principal_others + parts.len() + text.len() > MAX_PRINCIPAL_DRAFTS
+            || principal_others + parts.len() + text.len() > most
         {
             return Err(Error::Exhausted);
         }
@@ -878,6 +930,241 @@ impl Service {
         self.record(s, change)
     }
 
+    /// What an agent asks to propose (ADR-0033): first what it would affect, then, with the
+    /// token of exactly that, the proposal.
+    fn agent_proposes(
+        &mut self,
+        s: Who,
+        id: u64,
+        base: u64,
+        candidate: Candidate,
+        reason: String,
+        preview: Option<Digest>,
+    ) -> Result<Reply, Error> {
+        let agent = s.agent.ok_or(Error::Denied)?;
+        // Not granted, not there and only to be read are the same answer.
+        if !self.store.agent_can(agent, id, true) {
+            return Err(Error::Denied);
+        }
+        let hidden = match &candidate {
+            Candidate::Edit(Draft {
+                properties: Some(p),
+                ..
+            }) => self.hidden_links(s, id, p),
+            _ => Properties::new(),
+        };
+        let seen = {
+            let mut w = mbos_model::codec::Writer::default();
+            candidate.encode(&mut w);
+            mbos_model::bundle::seal(&w.0)
+        };
+        let mut rec = Record {
+            stamp: None,
+            principal: s.session.principal,
+            change: Change::AgentPropose {
+                agent,
+                id,
+                base,
+                candidate,
+                reason,
+                seen,
+                affects: 0,
+            },
+        };
+        let reads = |t: u64| self.may(s, t, Operation::Read);
+        mbos_model::preview::validate(
+            &self.store,
+            s.session.generation,
+            s.session.principal,
+            &rec,
+            reads,
+            |t| self.store.agent_can(agent, t, true),
+        )?;
+        let effect = matches!(
+            rec.change,
+            Change::AgentPropose {
+                candidate: Candidate::Effect { .. },
+                ..
+            }
+        );
+        let impact = if effect {
+            Vec::new()
+        } else {
+            mbos_model::graph::nearest_impact(&self.store, id, reads)?.0
+        };
+        let token = {
+            let mut bytes = b"agent".to_vec();
+            bytes.extend(s.session.generation.to_le_bytes());
+            bytes.extend(rec.encode());
+            self.token(&bytes)
+        };
+        match preview {
+            None => Ok(Reply::Preview {
+                head: token,
+                impact,
+            }),
+            Some(p) if p != token => Err(Error::Conflict),
+            Some(_) => {
+                if let Change::AgentPropose { affects, .. } = &mut rec.change {
+                    *affects = impact.len() as u32;
+                }
+                keep(&mut rec.change, hidden);
+                let (_, proposal) = self.commit(rec)?;
+                self.tell_writers(id);
+                Ok(Reply::Proposed { proposal })
+            }
+        }
+    }
+
+    /// What persons do with agents (ADR-0033): only from channels that may do all a person
+    /// may; carrying out an effect, only from Approvals.
+    fn agents(&mut self, s: Who, req: Request) -> Result<Reply, Error> {
+        let by = s.session.principal;
+        if s.object.is_some() || !self.writer(s) {
+            return Err(Error::Denied);
+        }
+        let commit = |svc: &mut Service, change| {
+            svc.commit(Record {
+                stamp: None,
+                principal: by,
+                change,
+            })
+        };
+        match req {
+            Request::GrantAgent { name, objects } => {
+                let agent = self.store.agents.len() as u32 + 1;
+                commit(
+                    self,
+                    Change::Agent {
+                        agent,
+                        name,
+                        objects,
+                    },
+                )?;
+                Ok(Reply::Agent { agent })
+            }
+            Request::EndAgent { agent } => {
+                commit(self, Change::AgentEnd { agent })?;
+                println!("modeld: agent {agent} of {by} ended");
+                Ok(Reply::Done)
+            }
+            Request::Agents => {
+                let mine = self.store.agents.iter().filter(|(_, a)| a.by == by);
+                let (v, _) = page(
+                    mine.rev().map(|(n, a)| AgentInfo {
+                        agent: *n,
+                        name: a.name.clone(),
+                        ended: a.ended,
+                        objects: a.objects.iter().map(|(id, p)| (*id, *p)).collect(),
+                    }),
+                    |a| a.agent as u64,
+                    |a| 13 + a.name.len() + 9 * a.objects.len(),
+                );
+                Ok(Reply::Agents(v))
+            }
+            Request::Effects => {
+                if !s.approve {
+                    return Err(Error::Denied);
+                }
+                let mine = self.store.effects.iter().filter(|(_, e)| {
+                    matches!(e.state, State::Approved | State::Started)
+                        && self.may(s, e.id, Operation::Write)
+                });
+                let (v, _) = page(
+                    mine.map(|(_, e)| self.effect(e)),
+                    |e| e.number,
+                    |e| 40 + e.to.len() + e.message.len(),
+                );
+                Ok(Reply::Effects(v))
+            }
+            Request::TakeEffect { id, number } | Request::EffectDone { id, number } => {
+                if !s.approve || !self.may(s, id, Operation::Write) {
+                    return Err(Error::Denied);
+                }
+                let waits = |e: &Effect| matches!(e.state, State::Approved | State::Started);
+                let all = &self.store.effects;
+                let (n, e) = all
+                    .iter()
+                    .find(|(_, e)| e.id == id && e.number == number && waits(e))
+                    .ok_or(Error::NotFound)?;
+                let (proposal, info, was) = (*n, self.effect(e), e.state);
+                let same = self.store.get(id).is_some_and(|o| o.revision() == e.base);
+                if matches!(req, Request::EffectDone { .. }) {
+                    let state = State::Done;
+                    commit(self, Change::Outcome { proposal, state })?;
+                    return Ok(Reply::Done);
+                }
+                // On record before the key leaves: from then on the receiver may have it,
+                // and only the same key again can tell.
+                if was == State::Approved {
+                    let state = if same { State::Started } else { State::Stale };
+                    commit(self, Change::Outcome { proposal, state })?;
+                    // Approved for a document that has changed since: never sent.
+                    if !same {
+                        return Err(Error::Conflict);
+                    }
+                }
+                Ok(Reply::Effects(alloc::vec![info]))
+            }
+            Request::Audit { after } => {
+                // Who may only read is not told of proposals.
+                let shown = self
+                    .store
+                    .audit
+                    .iter()
+                    .filter(|(id, _)| self.may(s, **id, Operation::Write));
+                let mut steps: Vec<_> = shown
+                    .flat_map(|(id, v)| v.iter().map(move |x| (*id, x)))
+                    .collect();
+                // Newest first; within one moment, the later step of the same proposal.
+                steps.sort_by_key(|(id, x)| (x.time, *id, x.number, x.what as u8));
+                let (items, next) = page(
+                    steps
+                        .into_iter()
+                        .rev()
+                        .zip(1..)
+                        .filter(|(_, at)| *at > after)
+                        .map(|((id, x), at)| self.audit_line(at, id, x)),
+                    |i| i.at,
+                    |i| 49 + i.object.len() + i.who.len() + i.agent.len() + i.reason.len(),
+                );
+                Ok(Reply::Audit { items, next })
+            }
+            _ => Err(Error::Malformed),
+        }
+    }
+
+    fn effect(&self, e: &Effect) -> EffectInfo {
+        EffectInfo {
+            id: e.id,
+            number: e.number,
+            key: e.key,
+            to: e.to.clone(),
+            message: e.message.clone(),
+        }
+    }
+
+    fn audit_line(&self, at: u64, id: u64, x: &mbos_model::agent::Step) -> AuditLine {
+        let who = self.store.acl.accounts.get(&x.who);
+        AuditLine {
+            at,
+            time: x.time,
+            id,
+            object: self.store.get(id).map_or("", |o| o.name.as_str()).into(),
+            number: x.number,
+            what: x.what,
+            who: who.map_or("", |a| a.name.as_str()).into(),
+            agent: self.agent_name(x.agent),
+            reason: x.reason.clone(),
+        }
+    }
+
+    /// "" for a person.
+    fn agent_name(&self, agent: u32) -> String {
+        let a = self.store.agents.get(&agent);
+        a.map_or_else(String::new, |a| a.name.clone())
+    }
+
     /// Export and import (ADR-0032), for channels that may do all a person may.
     fn transfer(&mut self, s: Who, req: Request) -> Result<Reply, Error> {
         use mbos_model::bundle;
@@ -930,20 +1217,22 @@ impl Service {
                 let plan = bundle::plan(&self.store, p, &b)?;
                 let names = b.model.objects.values().map(|o| (false, &o.name));
                 let kept = b.model.baselines.values().map(|b| (true, &b.name));
-                let verdicts = plan.objects.iter().map(|(_, v)| *v);
-                let verdicts = verdicts.chain(plan.baselines.values().map(|(_, v)| *v));
+                let other = |id: u64| self.store.owner(id).is_some_and(|o| o != p);
+                let verdicts = plan.objects.iter().map(|(id, v)| (*v, other(*id)));
+                let verdicts = verdicts.chain(plan.baselines.values().map(|(_, v)| (*v, false)));
                 let lines = names.chain(kept).zip(verdicts).zip(1..);
                 let (items, next) = page(
                     lines
-                        .map(|(((baseline, name), verdict), at)| PlanItem {
+                        .map(|(((baseline, name), (verdict, theirs)), at)| PlanItem {
                             at,
+                            theirs,
                             baseline,
                             name: name.clone(),
                             verdict,
                         })
                         .filter(|i| i.at > after),
                     |i| i.at,
-                    |i| 8 + 1 + 4 + i.name.len() + 17,
+                    |i| 8 + 2 + 4 + i.name.len() + 17,
                 );
                 Ok(Reply::Plan {
                     token,
@@ -966,7 +1255,9 @@ impl Service {
                 if !plan.acts() {
                     return Err(Error::Malformed);
                 }
-                if !journal_room(self.end + mbos_model::RESERVED, room) {
+                if !journal_room(self.end + mbos_model::RESERVED, room)
+                    || !self.store.affords(plan.cost)
+                {
                     return Err(Error::Exhausted);
                 }
                 let (records, size) = (bundle::records(p, bytes), bytes.len());
@@ -1051,6 +1342,8 @@ impl Service {
             Request::Delegate
             | Request::DelegateObject { .. }
             | Request::DelegateRead
+            | Request::DelegateAgent { .. }
+            | Request::AgentPropose { .. }
             | Request::Append { .. }
             | Request::Note { .. }
             | Request::AppendBytes { .. }
@@ -1116,6 +1409,13 @@ impl Service {
             | Request::ImportPart { .. }
             | Request::PlanImport { .. }
             | Request::Import { .. } => self.transfer(s, req),
+            Request::GrantAgent { .. }
+            | Request::EndAgent { .. }
+            | Request::Agents
+            | Request::Effects
+            | Request::TakeEffect { .. }
+            | Request::EffectDone { .. }
+            | Request::Audit { .. } => self.agents(s, req),
             Request::RefuseProposal { id, number } => {
                 // A decision is a write: never from a read-only channel (TA-6).
                 if s.object.is_some() || !self.may(s, id, Operation::Write) {
@@ -1167,7 +1467,7 @@ impl Service {
                 }
                 // Who proposed what, and why, is for those who decide: not for readers.
                 let pending = if self.may(s, id, Operation::Write) {
-                    self.pending(|p| p.id == id)
+                    self.pending(s.session.principal, |p| p.id == id)
                 } else {
                     Vec::new()
                 };
@@ -1180,9 +1480,9 @@ impl Service {
                 if s.object.is_some() || !self.writer(s) {
                     return Err(Error::Denied);
                 }
-                Ok(Reply::Waiting(
-                    self.pending(|p| self.may(s, p.id, Operation::Write)),
-                ))
+                Ok(Reply::Waiting(self.pending(s.session.principal, |p| {
+                    self.may(s, p.id, Operation::Write)
+                })))
             }
             Request::ReadProperties { id, rev } => {
                 if !self.may(s, id, Operation::Read) {
@@ -2065,7 +2365,7 @@ impl Service {
     }
 
     /// The pending proposals `shown` allows, as listed.
-    fn pending(&self, shown: impl Fn(&Proposal) -> bool) -> Vec<Pending> {
+    fn pending(&self, by: u32, shown: impl Fn(&Proposal) -> bool) -> Vec<Pending> {
         let name = |p: u32| {
             let a = self.store.acl.accounts.get(&p);
             a.map_or("", |a| a.name.as_str()).into()
@@ -2083,12 +2383,15 @@ impl Service {
                 name: name(p.by),
                 base: p.base,
                 reason: p.reason.clone(),
+                agent: self.agent_name(p.agent),
+                decide: self.store.decides(by, p),
+                effect: matches!(p.candidate, Candidate::Effect { .. }),
             })
             .collect()
     }
 
     /// Pending proposal `number` of `id`, with its number in the journal, for `s` to decide:
-    /// another person who may change the object, from a broad channel. One's own, unknown
+    /// who may decide it ([`Store::decides`]), from a broad channel. One's own, unknown
     /// and not allowed are the same answer.
     fn waiting_for(&self, s: Who, id: u64, number: u64) -> Result<(u64, &Proposal), Error> {
         if s.object.is_some() || !self.may(s, id, Operation::Write) {
@@ -2097,7 +2400,7 @@ impl Service {
         self.store
             .governance
             .find(id, number)
-            .filter(|(_, p)| p.by != s.session.principal)
+            .filter(|(_, p)| self.store.decides(s.session.principal, p))
             .ok_or(Error::Denied)
     }
 
@@ -2141,7 +2444,8 @@ impl Service {
         if made.collection != o.collection {
             parts.push(baseline::Part::Collection);
         }
-        let (impact, all) = if p.candidate == Candidate::End {
+        let changes = !matches!(p.candidate, Candidate::End | Candidate::Effect { .. });
+        let (impact, all) = if !changes {
             (Vec::new(), true)
         } else {
             mbos_model::graph::nearest_impact(&self.store, id, readable)?
@@ -2170,6 +2474,12 @@ impl Service {
             digest: self.digest(s, proposal, p),
             impact,
             more: !all,
+            agent: self.agent_name(p.agent),
+            affects: p.affects,
+            effect: match &p.candidate {
+                Candidate::Effect { to, message } => Some((to.clone(), message.clone())),
+                _ => None,
+            },
         }))
     }
 
@@ -2193,6 +2503,8 @@ impl Service {
             },
         };
         bytes.extend(candidate.encode());
+        bytes.extend(p.agent.to_le_bytes());
+        bytes.extend(p.affects.to_le_bytes());
         self.token(&bytes)
     }
 
@@ -2234,6 +2546,7 @@ impl Service {
                         backup,
                         approve,
                         object: None,
+                        agent: None,
                     },
                     draft: Default::default(),
                     note: None,
@@ -2269,6 +2582,7 @@ impl Service {
                         backup: false,
                         approve: false,
                         object: None,
+                        agent: None,
                     },
                     draft: Default::default(),
                     note: None,
@@ -2309,9 +2623,27 @@ fn monotonic() -> u64 {
 }
 
 /// Adds the hidden links an edit keeps (`Service::hidden_links`) to its properties.
+/// The content the appended `parts` are to a draft.
+fn staged_content(content: Staged, parts: Vec<u8>) -> Result<Option<Content>, Error> {
+    Ok(match content {
+        Staged::None if parts.is_empty() => None,
+        Staged::None => return Err(Error::Malformed),
+        Staged::Text => Some(Content::Text(whole(parts, "")?)),
+        Staged::File => Some(Content::Bytes(parts)),
+    })
+}
+
 fn keep(change: &mut Change, hidden: Properties) {
     if let Change::Properties { properties, .. }
     | Change::BindSchema { properties, .. }
+    | Change::AgentPropose {
+        candidate:
+            Candidate::Edit(Draft {
+                properties: Some(properties),
+                ..
+            }),
+        ..
+    }
     | Change::ProposeObject {
         candidate:
             Candidate::Edit(Draft {
@@ -2419,6 +2751,9 @@ enum Scope {
     /// Every object the parent's principal may read, writing nothing (`DelegateRead`,
     /// ADR-0025). Refused to an object-scoped parent: it would widen itself.
     ReadOnly,
+    /// An agent of this person (`DelegateAgent`, ADR-0033), from a channel that may do all
+    /// the person may.
+    Agent(u32),
 }
 
 /// A new channel bound to the same principal and grant generation as `who`, reaching `scope`.
@@ -2439,6 +2774,10 @@ fn delegate(
     if svc.failed {
         return Err(Error::Unavailable);
     }
+    // An agent hands nothing on.
+    if who.agent.is_some() {
+        return Err(Error::Denied);
+    }
     match scope {
         // Legacy delegation from a scoped parent retains its exact scope and rights.
         Scope::Same => {}
@@ -2458,6 +2797,16 @@ fn delegate(
                 return Err(Error::Denied);
             }
             who.write = false;
+        }
+        Scope::Agent(agent) => {
+            let its = svc.store.agents.get(&agent);
+            if who.object.is_some()
+                || !who.write
+                || its.is_none_or(|a| a.by != s.principal || a.ended)
+            {
+                return Err(Error::Denied);
+            }
+            (who.write, who.agent) = (false, Some(agent));
         }
     }
     room(conns, s.principal)?;
@@ -2593,6 +2942,7 @@ fn main() {
                         Some((seq, Scope::Object(id, write)))
                     }
                     Ok((seq, Request::DelegateRead)) => Some((seq, Scope::ReadOnly)),
+                    Ok((seq, Request::DelegateAgent { agent })) => Some((seq, Scope::Agent(agent))),
                     _ => None,
                 };
                 if let Some((seq, scope)) = delegation

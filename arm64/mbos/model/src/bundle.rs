@@ -17,6 +17,7 @@ use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::cell::Cell;
 
 use vibe_crypto::hash::{Hash, Sha256};
 
@@ -196,7 +197,7 @@ pub struct Plan {
     /// For each baseline, by its identity in the bundle: its identity here.
     pub baselines: BTreeMap<u64, (u64, Verdict)>,
     /// What it adds to the memory budget.
-    pub(crate) cost: usize,
+    pub cost: usize,
 }
 
 impl Plan {
@@ -211,7 +212,7 @@ impl Plan {
 pub fn seal(bytes: &[u8]) -> [u8; 32] {
     let mut h = Sha256::new();
     h.update(bytes);
-    h.finalize().into()
+    h.finalize()
 }
 
 /// The fields and type of `rev` as a person who may read `readable` sees them. A type whose
@@ -321,6 +322,10 @@ pub fn export(
     let ids = selection(store, chosen, &baselines, readable)?;
     let number: BTreeMap<u64, u64> = ids.iter().copied().zip(1..).collect();
     let to = |id: u64| number.get(&id).copied().unwrap_or(0);
+    let agent = |n: u32| match store.agents.get(&n) {
+        Some(a) => alloc::format!(" (agent {})", a.name),
+        None => String::new(),
+    };
     let who = |p: u32| match store.acl.accounts.get(&p) {
         Some(a) => a.name.clone(),
         None if p == SYSTEM => "system".into(),
@@ -347,6 +352,7 @@ pub fn export(
     for &id in &ids {
         let o = store.get(id).ok_or(Error::NotFound)?;
         let origin = o.origin.unwrap_or(Origin { instance, id });
+        let tells = store.allowed(person, id, true);
         w.0.extend(origin.instance);
         w.u64(origin.id)
             .u8((store.owner(id) == Some(SYSTEM)) as u8 | (o.trashed as u8) << 1)
@@ -358,8 +364,14 @@ pub fn export(
         w.u32(o.revisions.len() as u32);
         let mut before: Option<&Revision> = None;
         for rev in &o.revisions {
-            let approver = rev.approval.as_ref().map(|a| a.approver);
-            told(&rev.past, rev.principal, &rev.stamp, approver).encode(&mut w);
+            // Who decided, and for which agent, is for who may change the document.
+            let approval = rev.approval.as_ref().filter(|_| tells);
+            let approver = approval.map(|a| a.approver);
+            let mut past = told(&rev.past, rev.principal, &rev.stamp, approver);
+            if let (None, Some(a)) = (&rev.past, approval) {
+                past.author.push_str(&agent(a.agent));
+            }
+            past.encode(&mut w);
             w.u64(rev.restored_from);
             if before.is_some_and(|b| b.text == rev.text && b.data == rev.data) {
                 w.u8(0);
@@ -444,13 +456,44 @@ fn revision(r: &mut Reader, before: Option<&Revision>) -> Result<Revision, Error
     Ok(rev)
 }
 
+/// Compares contents. Revisions share the ones that repeat, so the last answer is kept: a
+/// small bundle can name one large text many times.
+#[derive(Default)]
+struct Same(Cell<Option<([usize; 4], bool)>>);
+
+impl Same {
+    fn content(&self, a: &Revision, b: &Revision) -> bool {
+        let data = |r: &Revision| r.data.as_ref().map_or(0, |d| Rc::as_ptr(d) as usize);
+        let at = [
+            Rc::as_ptr(&a.text) as usize,
+            Rc::as_ptr(&b.text) as usize,
+            data(a),
+            data(b),
+        ];
+        match self.0.get() {
+            Some((was, same)) if was == at => same,
+            _ => {
+                let same = a.text == b.text && a.data == b.data;
+                self.0.set(Some((at, same)));
+                same
+            }
+        }
+    }
+}
+
 /// Whether one object's history could have been made here, links and types aside.
 fn check_history(o: &Object) -> Result<(), Error> {
+    let same = Same::default();
     let mut kind: Option<u64> = None;
     let mut defines = false;
     for (i, rev) in o.revisions.iter().enumerate() {
         let of = rev.binding.map(|b| b.id);
-        let ok = rev.restored_from <= i as u64
+        let restored = match rev.restored_from {
+            0 => true,
+            n if n > i as u64 => false,
+            n => same.content(&o.revisions[n as usize - 1], rev),
+        };
+        let ok = restored
             && (!defines || rev.schema.is_some())
             && (rev.schema.is_none() || (kind.or(of).is_none() && rev.properties.is_empty()))
             && (of.is_none() || kind.is_none() || of == kind);
@@ -587,6 +630,7 @@ struct Planner<'a> {
     here: BTreeMap<u64, u64>,
     /// How many of the bundle's first revisions the object here has too.
     agreed: BTreeMap<u64, u64>,
+    contents: Same,
 }
 
 impl Planner<'_> {
@@ -595,7 +639,8 @@ impl Planner<'_> {
     }
 
     /// The objects here for the bundle's, as far as this person can know: one they may not
-    /// read is not mentioned, they get their own copy. Among several, one they may write.
+    /// read is not mentioned, they get their own copy. Among several, their own, else one
+    /// they may write.
     fn find(&mut self) {
         let mut known: BTreeMap<Origin, u64> = BTreeMap::new();
         let mut builtin: BTreeMap<&str, u64> = BTreeMap::new();
@@ -603,8 +648,11 @@ impl Planner<'_> {
             let made_here = self.store.instance.map(|instance| Origin { instance, id });
             if let Some(origin) = o.origin.or(made_here) {
                 let at = known.entry(origin).or_insert(id);
-                let writes = |id| self.store.allowed(self.by, id, true);
-                if !writes(*at) && writes(id) {
+                let rank = |id| match self.store.owner(id) {
+                    Some(o) if o == self.by => 2,
+                    _ => self.store.allowed(self.by, id, true) as u8,
+                };
+                if rank(id) > rank(*at) {
                     *at = id;
                 }
             }
@@ -633,8 +681,7 @@ impl Planner<'_> {
     fn same(&self, ours: &Revision, theirs: &Revision) -> bool {
         let (p, b) = seen(self.store, ours, &|id| self.reads(id));
         let to = |n: u64| self.local(n);
-        ours.text == theirs.text
-            && ours.data == theirs.data
+        self.contents.content(ours, theirs)
             && ours.schema == theirs.schema
             && b == theirs.binding.map(|b| Reference { id: to(b.id), ..b })
             && p == relink(&theirs.properties, &to)
@@ -738,6 +785,7 @@ pub fn plan(store: &Store, by: u32, bundle: &Bundle) -> Result<Plan, Error> {
         bundle,
         here: BTreeMap::new(),
         agreed: BTreeMap::new(),
+        contents: Same::default(),
     };
     p.find();
     let mut verdicts: BTreeMap<u64, Verdict> = bundle
@@ -751,28 +799,36 @@ pub fn plan(store: &Store, by: u32, bundle: &Bundle) -> Result<Plan, Error> {
     let (mut waiting, mut mine) = (0, 0);
     for q in store.governance.pending.values() {
         waiting += 1;
-        mine += (q.by == by) as usize;
+        mine += (q.by == by && q.agent == 0) as usize;
     }
-    // What is refused takes with it what needs it: again until nothing more falls.
-    loop {
-        let mut fell = false;
-        for (&n, o) in &bundle.model.objects {
-            let v = verdicts[&n];
-            let missing = p.used(o, v).iter().any(|rev| {
-                references(&rev.properties, rev.binding).any(|r| !p.brings(&verdicts, r))
-            });
-            let why = if missing {
-                Why::Depends
-            } else if v.acts() && !fits(&p, n, o, v, &readable) {
-                Why::Type
-            } else {
-                continue;
-            };
-            verdicts.insert(n, Verdict::Refused(why));
-            fell = true;
+    // What is refused takes with it what needs it, and that what needs it in turn.
+    let mut needed: BTreeMap<u64, Vec<(u64, u64)>> = BTreeMap::new();
+    let mut fallen = Vec::new();
+    for (&n, o) in &bundle.model.objects {
+        let v = verdicts[&n];
+        let mut missing = false;
+        for rev in p.used(o, v) {
+            for r in references(&rev.properties, rev.binding) {
+                missing |= !p.brings(&verdicts, r);
+                needed.entry(r.id).or_default().push((n, r.revision));
+            }
         }
-        if !fell {
-            break;
+        let why = if missing {
+            Why::Depends
+        } else if v.acts() && !fits(&p, n, o, v, &readable) {
+            Why::Type
+        } else {
+            continue;
+        };
+        verdicts.insert(n, Verdict::Refused(why));
+        fallen.push(n);
+    }
+    while let Some(id) = fallen.pop() {
+        for (n, revision) in needed.remove(&id).unwrap_or_default() {
+            if verdicts[&n].acts() && !p.brings(&verdicts, Reference { id, revision }) {
+                verdicts.insert(n, Verdict::Refused(Why::Depends));
+                fallen.push(n);
+            }
         }
     }
     let mut next = store.next_id();
@@ -790,7 +846,13 @@ pub fn plan(store: &Store, by: u32, bundle: &Bundle) -> Result<Plan, Error> {
             let id = p.here[&n];
             let now = store.objects[&id].latest();
             let made = adapt(store, o.latest(), Some(now), &to, &readable);
-            let candidate = Candidate::Edit(draft(now, &made));
+            let change = draft(now, &made);
+            // All that differs is what this person cannot see, or a type that stays.
+            if change == Draft::default() {
+                verdicts.insert(n, Verdict::Same);
+                continue;
+            }
+            let candidate = Candidate::Edit(change);
             let pending = store.governance.edit_of(id, by);
             let v = match pending {
                 Some(q) if q.base == from && q.candidate == candidate => Verdict::Waiting,
@@ -982,6 +1044,7 @@ impl Store {
                     if let Some(l) = self.objects.get_mut(&id) {
                         l.revisions.append(&mut made);
                     }
+                    self.drop_stale(id, by, time);
                     touched.push((id, to));
                 }
                 Verdict::Propose { from } => {
@@ -989,9 +1052,7 @@ impl Store {
                         continue;
                     };
                     let candidate = Candidate::Edit(draft(l.latest(), &made[0]));
-                    let g = &mut self.governance;
-                    g.drop_on(id, |p| p.by != by || p.candidate == Candidate::End);
-                    g.add(id, by, from, candidate, "import".into());
+                    self.propose(by, id, from, candidate, "import".into(), time);
                     touched.push((id, 0));
                 }
                 _ => {}
@@ -1610,5 +1671,160 @@ mod tests {
         let p = &a.store.get(x).unwrap().latest().properties;
         assert_eq!(p["note"], text("done"));
         assert_eq!(p["secret"], link(secret, 0));
+    }
+
+    /// An object of a bundle written by hand: `revs` revisions of `text`, the last one with
+    /// `last`, all with `p`.
+    fn object(
+        w: &mut Writer,
+        from: (u8, u64),
+        name: &str,
+        texts: &[&str],
+        restored: u64,
+        p: &Properties,
+    ) {
+        w.0.extend([from.0; 16]);
+        w.u64(from.1).u8(0).str("").u32(1).str(name);
+        w.u32(texts.len() as u32);
+        for (i, t) in texts.iter().enumerate() {
+            w.str("").u64(0).str("").str("").str("");
+            w.u64(if i + 1 == texts.len() { restored } else { 0 });
+            match i > 0 && texts[i - 1] == *t {
+                true => w.u8(0),
+                false => w.u8(1).str(t),
+            };
+            semantic::encode(p, w);
+            w.u64(0).u64(0).u8(0);
+        }
+    }
+    fn by_hand(n: u32, objects: impl Fn(&mut Writer)) -> Vec<u8> {
+        let mut w = Writer::default();
+        w.0.extend(MAGIC);
+        w.0.extend([7; 16]);
+        w.u64(0).str("x").u32(n);
+        objects(&mut w);
+        w.u32(0);
+        let d = seal(&w.0);
+        w.0.extend(d);
+        w.0
+    }
+
+    #[test]
+    fn a_long_chain_of_what_falls_is_planned_at_once() {
+        let mut j = J::new(1);
+        let here = j.create(ANNA, "X", "here");
+        // Each pins the next; the last pins what is different here. All fall, one by one.
+        let n = 20_000;
+        let b = by_hand(n as u32 + 2, |w| {
+            for i in 1..=n {
+                let p = [("a".into(), link(i + 1, 1))].into();
+                object(w, (7, i), "n", &[""], 0, &p);
+            }
+            object(w, (1, here), "X", &["there"], 0, &Properties::new());
+            object(w, (7, n + 9), "new", &[""], 0, &Properties::new());
+        });
+        let v = j.verdicts(ANNA, &b);
+        let falls = |v: &(String, Verdict)| v.1 == Verdict::Refused(Why::Depends);
+        assert_eq!(v.iter().filter(|v| falls(v)).count(), n as usize);
+        assert_eq!(v[n as usize].1, Verdict::Conflict { after: 0 });
+        assert_eq!(v[n as usize + 1].1, Verdict::Create);
+    }
+
+    #[test]
+    fn a_large_text_repeated_many_times_is_compared_once() {
+        let mut j = J::new(1);
+        let large = "t".repeat(MAX_TEXT);
+        let texts = alloc::vec![large.as_str(); 20_000];
+        let b = by_hand(1, |w| object(w, (7, 1), "L", &texts, 1, &Properties::new()));
+        j.import(ANNA, &b).unwrap();
+        assert_eq!(j.verdicts(ANNA, &b)[0].1, Verdict::Same);
+    }
+
+    #[test]
+    fn a_restored_revision_holds_what_it_restores() {
+        let b = |last| {
+            by_hand(1, |w| {
+                object(w, (7, 1), "D", &["pay 10", last], 1, &Properties::new())
+            })
+        };
+        assert!(decode(&b("pay 10")).is_ok());
+        assert_eq!(decode(&b("pay 9999")).err(), Some(Error::Malformed));
+    }
+
+    #[test]
+    fn an_update_goes_to_ones_own_copy_first() {
+        let mut there = J::new(2);
+        let id = there.create(ANNA, "Plan", "v1");
+        let first = there.export(ANNA, &[id]).unwrap();
+        let mut j = J::new(1);
+        j.import(ANNA, &first).unwrap();
+        let hers = j.named(ANNA, "Plan");
+        j.import(BRUNO, &first).unwrap();
+        let his = j.named(BRUNO, "Plan");
+        assert_ne!(hers, his);
+        j.share(hers, true);
+        there.write(ANNA, id, "v2");
+        j.import(BRUNO, &there.export(ANNA, &[id]).unwrap())
+            .unwrap();
+        assert_eq!(*j.store.get(his).unwrap().latest().text, "v2");
+        assert_eq!(*j.store.get(hers).unwrap().latest().text, "v1");
+    }
+
+    #[test]
+    fn a_reader_is_not_told_who_approved() {
+        let mut j = J::new(1);
+        let id = j.create(ANNA, "Doc", "x");
+        j.share(id, true);
+        let (name, objects) = ("Scribe".into(), alloc::vec![(id, true)]);
+        j.commit(
+            ANNA,
+            Change::Agent {
+                agent: 1,
+                name,
+                objects,
+            },
+        );
+        let candidate = Candidate::Edit(Draft {
+            content: Some(Content::Text("y".into())),
+            ..Draft::default()
+        });
+        let change = Change::AgentPropose {
+            agent: 1,
+            id,
+            base: 1,
+            candidate,
+            reason: String::new(),
+            seen: [0; 32],
+            affects: 0,
+        };
+        j.commit(ANNA, change);
+        let (proposal, baseline) = (j.store.governance.last, j.head);
+        let approve = true;
+        j.commit(
+            ANNA,
+            Change::Decide {
+                proposal,
+                approve,
+                baseline,
+            },
+        );
+        let told = |j: &J| {
+            let b = decode(&j.export(BRUNO, &[id]).unwrap()).unwrap();
+            let past = b.model.get(1).unwrap().latest().past.clone().unwrap();
+            (past.author.clone(), past.approver.clone())
+        };
+        assert_eq!(told(&j), ("Anna (agent Scribe)".into(), "Anna".into()));
+        j.share(id, false);
+        assert_eq!(told(&j), ("Anna".into(), String::new()));
+    }
+
+    #[test]
+    fn what_does_not_fit_in_memory_is_known_before() {
+        let j = J::new(1);
+        let texts = alloc::vec!["x"; 120_000];
+        let b = by_hand(1, |w| object(w, (7, 1), "n", &texts, 0, &Properties::new()));
+        let cost = plan(&j.store, ANNA, &decode(&b).unwrap()).unwrap().cost;
+        assert!(!j.store.affords(cost));
+        assert!(j.store.affords(1024));
     }
 }

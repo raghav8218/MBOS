@@ -10,6 +10,7 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use crate::agent::{self, What};
 use crate::baseline::{self, Difference, End, Kind, Part};
 use crate::bundle::{Past, Verdict};
 use crate::codec::{Reader, Writer};
@@ -295,6 +296,51 @@ pub enum Request {
     Import {
         token: [u8; 32],
     },
+    /// A new agent for this person: what it may read, and of what it may propose changes
+    /// (ADR-0033).
+    GrantAgent {
+        name: String,
+        objects: Vec<(u64, bool)>,
+    },
+    EndAgent {
+        agent: u32,
+    },
+    /// This person's agents.
+    Agents,
+    /// A channel for a program that is to be `agent`: the reply carries it.
+    DelegateAgent {
+        agent: u32,
+    },
+    /// An agent's only way to act. Without `preview`: what the change would affect, and a
+    /// token. With that token: the same change becomes a proposal, `Conflict` after any
+    /// other change of the journal. An `effect` (receiver, message) comes without a draft.
+    AgentPropose {
+        id: u64,
+        base: u64,
+        draft: Draft,
+        content: Staged,
+        effect: Option<(String, String)>,
+        reason: String,
+        preview: Option<[u8; 32]>,
+    },
+    /// Effects this person approved that are not known to have been carried out.
+    Effects,
+    /// Begins (again) to carry out an approved effect: its key, receiver and message.
+    /// `Conflict`: its document changed since, so it never will be.
+    TakeEffect {
+        id: u64,
+        number: u64,
+    },
+    /// The receiver has it.
+    EffectDone {
+        id: u64,
+        number: u64,
+    },
+    /// Every step of the proposals of the documents this person may change, newest first,
+    /// after line `after`.
+    Audit {
+        after: u64,
+    },
     /// Freezes everything the caller may read now, outside the trash, as a baseline named
     /// `name` (ADR-0029); `shared`: other persons see it too, each only what they may read.
     /// The reason comes from `Note`. Answered by `Baseline`.
@@ -397,6 +443,8 @@ pub struct PlanItem {
     /// Its place in the plan, from 1.
     pub at: u64,
     pub baseline: bool,
+    /// The document here belongs to someone else.
+    pub theirs: bool,
     pub name: String,
     pub verdict: Verdict,
 }
@@ -610,6 +658,15 @@ pub enum Reply {
         items: Vec<PlanItem>,
         next: u64,
     },
+    Agent {
+        agent: u32,
+    },
+    Agents(Vec<AgentInfo>),
+    Effects(Vec<EffectInfo>),
+    Audit {
+        items: Vec<AuditLine>,
+        next: u64,
+    },
     /// The new baseline's identity.
     Baseline {
         id: u64,
@@ -639,6 +696,12 @@ pub struct Pending {
     /// The revision it changes; 0: it proposes to stop requiring approval.
     pub base: u64,
     pub reason: String,
+    /// The agent that proposed it for that person ("": the person did).
+    pub agent: String,
+    /// The caller may decide it (from Approvals); otherwise it is theirs to withdraw.
+    pub decide: bool,
+    /// Not a change of the object but an effect outside.
+    pub effect: bool,
 }
 
 /// Everything a proposal changes, as its reviewer may see it. The text or file itself is
@@ -672,6 +735,12 @@ pub struct Review {
     /// when there are `more` than a review lists.
     pub impact: Vec<Impact>,
     pub more: bool,
+    /// The agent that proposed it ("": a person did), and how many documents it was shown
+    /// that the change affects.
+    pub agent: String,
+    pub affects: u32,
+    /// What would be sent, and to whom, instead of a change.
+    pub effect: Option<(String, String)>,
 }
 
 fn flag(b: u8) -> Result<bool, Error> {
@@ -797,6 +866,38 @@ impl Request {
             Request::ImportPart { offset, data } => w.u8(56).u32(*offset).bytes(data),
             Request::PlanImport { after } => w.u8(57).u64(*after),
             Request::Import { token } => w.u8(58).bytes(token),
+            Request::GrantAgent { name, objects } => {
+                w.u8(59).str(name);
+                agent::encode_grants(objects, &mut w);
+                &mut w
+            }
+            Request::EndAgent { agent } => w.u8(60).u32(*agent),
+            Request::Agents => w.u8(61),
+            Request::DelegateAgent { agent } => w.u8(62).u32(*agent),
+            Request::AgentPropose {
+                id,
+                base,
+                draft,
+                content,
+                effect,
+                reason,
+                preview,
+            } => {
+                w.u8(63).u64(*id).u64(*base).str(reason).u8(*content as u8);
+                draft.encode(&mut w);
+                w.u8(effect.is_some() as u8 | (preview.is_some() as u8) << 1);
+                if let Some((to, message)) = effect {
+                    w.str(to).str(message);
+                }
+                if let Some(p) = preview {
+                    w.bytes(p);
+                }
+                &mut w
+            }
+            Request::Effects => w.u8(64),
+            Request::TakeEffect { id, number } => w.u8(65).u64(*id).u64(*number),
+            Request::EffectDone { id, number } => w.u8(66).u64(*id).u64(*number),
+            Request::Audit { after } => w.u8(67).u64(*after),
             Request::CreateBaseline { name, shared } => w.u8(42).str(name).u8(*shared as u8),
             Request::Baselines => w.u8(43),
             Request::OpenBaseline { baseline, after } => w.u8(44).u64(*baseline).u64(*after),
@@ -956,16 +1057,7 @@ impl Request {
             48 => Request::Waiting,
             49 => {
                 let (id, base) = (r.u64()?, r.u64()?);
-                let content = match r.u8()? {
-                    0 => Staged::None,
-                    1 => Staged::Text,
-                    2 => Staged::File,
-                    _ => return Err(Error::Malformed),
-                };
-                let draft = Draft::decode(&mut r)?;
-                if draft.content.is_some() {
-                    return Err(Error::Malformed);
-                }
+                let (draft, content) = decode_draft(&mut r)?;
                 Request::Propose {
                     id,
                     base,
@@ -1009,6 +1101,50 @@ impl Request {
             58 => Request::Import {
                 token: r.bytes(32)?.try_into().map_err(|_| Error::Malformed)?,
             },
+            59 => Request::GrantAgent {
+                name: r.str(MAX_NAME)?,
+                objects: agent::decode_grants(&mut r)?,
+            },
+            60 => Request::EndAgent { agent: r.u32()? },
+            61 => Request::Agents,
+            62 => Request::DelegateAgent { agent: r.u32()? },
+            63 => {
+                let (id, base, reason) = (r.u64()?, r.u64()?, r.str(MAX_NAME)?);
+                let (draft, content) = decode_draft(&mut r)?;
+                let flags = r.u8()?;
+                if flags > 3 {
+                    return Err(Error::Malformed);
+                }
+                let effect = if flags & 1 != 0 {
+                    Some((r.str(MAX_NAME)?, r.str(agent::MAX_MESSAGE)?))
+                } else {
+                    None
+                };
+                let preview = if flags & 2 != 0 {
+                    Some(r.bytes(32)?.try_into().map_err(|_| Error::Malformed)?)
+                } else {
+                    None
+                };
+                Request::AgentPropose {
+                    id,
+                    base,
+                    draft,
+                    content,
+                    effect,
+                    reason,
+                    preview,
+                }
+            }
+            64 => Request::Effects,
+            65 => Request::TakeEffect {
+                id: r.u64()?,
+                number: r.u64()?,
+            },
+            66 => Request::EffectDone {
+                id: r.u64()?,
+                number: r.u64()?,
+            },
+            67 => Request::Audit { after: r.u64()? },
             42 => Request::CreateBaseline {
                 name: r.str(MAX_NAME)?,
                 shared: flag(r.u8()?)?,
@@ -1119,6 +1255,76 @@ fn decode_schema(r: &mut Reader) -> Result<Option<crate::schema::Schema>, Error>
     })
 }
 
+/// A draft and what the staged parts are to it.
+fn decode_draft(r: &mut Reader) -> Result<(Draft, Staged), Error> {
+    let content = match r.u8()? {
+        0 => Staged::None,
+        1 => Staged::Text,
+        2 => Staged::File,
+        _ => return Err(Error::Malformed),
+    };
+    let draft = Draft::decode(r)?;
+    if draft.content.is_some() {
+        return Err(Error::Malformed);
+    }
+    Ok((draft, content))
+}
+
+/// One person's grant to an agent.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgentInfo {
+    pub agent: u32,
+    pub name: String,
+    pub ended: bool,
+    pub objects: Vec<(u64, bool)>,
+}
+
+/// An approved effect: not known to have been carried out.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EffectInfo {
+    pub id: u64,
+    pub number: u64,
+    /// The same every time it is tried: what makes trying again safe.
+    pub key: [u8; 16],
+    pub to: String,
+    pub message: String,
+}
+
+/// One step in the life of a proposal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AuditLine {
+    /// Its place in the answer, from 1.
+    pub at: u64,
+    pub time: u64,
+    pub id: u64,
+    pub object: String,
+    pub number: u64,
+    pub what: What,
+    /// Who did it, by name.
+    pub who: String,
+    /// The agent that proposed it ("": a person did).
+    pub agent: String,
+    pub reason: String,
+}
+
+fn encode_effect(e: &EffectInfo, w: &mut Writer) {
+    w.u64(e.id)
+        .u64(e.number)
+        .bytes(&e.key)
+        .str(&e.to)
+        .str(&e.message);
+}
+
+fn decode_effect(r: &mut Reader) -> Result<EffectInfo, Error> {
+    Ok(EffectInfo {
+        id: r.u64()?,
+        number: r.u64()?,
+        key: r.bytes(16)?.try_into().map_err(|_| Error::Malformed)?,
+        to: r.str(MAX_NAME)?,
+        message: r.str(agent::MAX_MESSAGE)?,
+    })
+}
+
 fn encode_pending(w: &mut Writer, v: &[Pending]) {
     w.u32(v.len() as u32);
     for p in v {
@@ -1128,7 +1334,9 @@ fn encode_pending(w: &mut Writer, v: &[Pending]) {
             .u32(p.by)
             .str(&p.name)
             .u64(p.base)
-            .str(&p.reason);
+            .str(&p.reason)
+            .str(&p.agent)
+            .u8(p.decide as u8 | (p.effect as u8) << 1);
     }
 }
 fn decode_pending(r: &mut Reader) -> Result<Vec<Pending>, Error> {
@@ -1146,6 +1354,17 @@ fn decode_pending(r: &mut Reader) -> Result<Vec<Pending>, Error> {
                 name: r.str(crate::acl::MAX_PERSON)?,
                 base: r.u64()?,
                 reason: r.str(MAX_NAME)?,
+                agent: r.str(MAX_NAME)?,
+                decide: false,
+                effect: false,
+            })
+            .and_then(|p: Pending| match r.u8()? {
+                f @ 0..=3 => Ok(Pending {
+                    decide: f & 1 != 0,
+                    effect: f & 2 != 0,
+                    ..p
+                }),
+                _ => Err(Error::Malformed),
             })
         })
         .collect()
@@ -1244,6 +1463,41 @@ impl Reply {
                 encode_binding(&mut w, &v.binding);
                 encode_schema(&mut w, &v.schema);
                 encode_impact(&mut w, &v.impact);
+                w.str(&v.agent).u32(v.affects).u8(v.effect.is_some() as u8);
+                if let Some((to, message)) = &v.effect {
+                    w.str(to).str(message);
+                }
+            }
+            Reply::Agent { agent } => {
+                w.u8(36).u32(*agent);
+            }
+            Reply::Agents(v) => {
+                w.u8(37).u32(v.len() as u32);
+                for a in v {
+                    let grants = &a.objects;
+                    w.u32(a.agent).str(&a.name).u8(a.ended as u8);
+                    agent::encode_grants(grants, &mut w);
+                }
+            }
+            Reply::Effects(v) => {
+                w.u8(38).u32(v.len() as u32);
+                for e in v {
+                    encode_effect(e, &mut w);
+                }
+            }
+            Reply::Audit { items, next } => {
+                w.u8(39).u64(*next).u32(items.len() as u32);
+                for i in items {
+                    w.u64(i.at)
+                        .u64(i.time)
+                        .u64(i.id)
+                        .str(&i.object)
+                        .u64(i.number)
+                        .u8(i.what as u8)
+                        .str(&i.who)
+                        .str(&i.agent)
+                        .str(&i.reason);
+                }
             }
             Reply::Exported { size, seal } => {
                 w.u8(34).u32(*size).bytes(seal);
@@ -1264,7 +1518,9 @@ impl Reply {
                     .u64(*next)
                     .u32(items.len() as u32);
                 for i in items {
-                    w.u64(i.at).u8(i.baseline as u8).str(&i.name);
+                    w.u64(i.at)
+                        .u8(i.baseline as u8 | (i.theirs as u8) << 1)
+                        .str(&i.name);
                     i.verdict.encode(&mut w);
                 }
             }
@@ -1703,9 +1959,73 @@ impl Reply {
                     binding: decode_binding(&mut r)?,
                     schema: decode_schema(&mut r)?,
                     impact: decode_impact(&mut r)?,
+                    agent: r.str(MAX_NAME)?,
+                    affects: r.u32()?,
+                    effect: match r.u8()? {
+                        0 => None,
+                        1 => Some((r.str(MAX_NAME)?, r.str(agent::MAX_MESSAGE)?)),
+                        _ => return Err(Error::Malformed),
+                    },
                 })
             }
             33 => Reply::Waiting(decode_pending(&mut r)?),
+            36 => Reply::Agent { agent: r.u32()? },
+            37 => {
+                let n = r.u32()? as usize;
+                if n > MAX_ENTRIES {
+                    return Err(Error::Malformed);
+                }
+                let mut v = Vec::with_capacity(n);
+                for _ in 0..n {
+                    v.push(AgentInfo {
+                        agent: r.u32()?,
+                        name: r.str(MAX_NAME)?,
+                        ended: match r.u8()? {
+                            0 => false,
+                            1 => true,
+                            _ => return Err(Error::Malformed),
+                        },
+                        objects: agent::decode_grants(&mut r)?,
+                    });
+                }
+                Reply::Agents(v)
+            }
+            38 => {
+                let n = r.u32()? as usize;
+                if n > MAX_ENTRIES {
+                    return Err(Error::Malformed);
+                }
+                Reply::Effects(
+                    (0..n)
+                        .map(|_| decode_effect(&mut r))
+                        .collect::<Result<_, _>>()?,
+                )
+            }
+            39 => {
+                let (next, n) = (r.u64()?, r.u32()? as usize);
+                if n > MAX_ENTRIES {
+                    return Err(Error::Malformed);
+                }
+                let mut items = Vec::with_capacity(n);
+                for _ in 0..n {
+                    items.push(AuditLine {
+                        at: r.u64()?,
+                        time: r.u64()?,
+                        id: r.u64()?,
+                        object: r.str(MAX_NAME)?,
+                        number: r.u64()?,
+                        what: {
+                            let w = r.u8()?;
+                            let mut all = What::ALL.into_iter();
+                            all.find(|x| *x as u8 == w).ok_or(Error::Malformed)?
+                        },
+                        who: r.str(MAX_NAME)?,
+                        agent: r.str(MAX_NAME)?,
+                        reason: r.str(MAX_NAME)?,
+                    });
+                }
+                Reply::Audit { items, next }
+            }
             34 => Reply::Exported {
                 size: r.u32()?,
                 seal: r.bytes(32)?.try_into().map_err(|_| Error::Malformed)?,
@@ -1720,13 +2040,14 @@ impl Reply {
                 }
                 let mut items = Vec::with_capacity(n);
                 for _ in 0..n {
+                    let (at, flags) = (r.u64()?, r.u8()?);
+                    if flags > 3 {
+                        return Err(Error::Malformed);
+                    }
                     items.push(PlanItem {
-                        at: r.u64()?,
-                        baseline: match r.u8()? {
-                            0 => false,
-                            1 => true,
-                            _ => return Err(Error::Malformed),
-                        },
+                        at,
+                        baseline: flags & 1 != 0,
+                        theirs: flags & 2 != 0,
                         name: r.str(MAX_NAME)?,
                         verdict: Verdict::decode(&mut r)?,
                     });
@@ -2596,6 +2917,38 @@ mod semantic_wire_tests {
             },
             Request::PlanImport { after: 3 },
             Request::Import { token: [5; 32] },
+            Request::GrantAgent {
+                name: "Scribe".into(),
+                objects: alloc::vec![(3, true), (9, false)],
+            },
+            Request::EndAgent { agent: 2 },
+            Request::Agents,
+            Request::DelegateAgent { agent: 2 },
+            Request::AgentPropose {
+                id: 4,
+                base: 2,
+                draft: Draft {
+                    name: Some("Nuovo".into()),
+                    ..Draft::default()
+                },
+                content: Staged::Text,
+                effect: None,
+                reason: "why".into(),
+                preview: Some([8; 32]),
+            },
+            Request::AgentPropose {
+                id: 4,
+                base: 2,
+                draft: Draft::default(),
+                content: Staged::None,
+                effect: Some(("supplier".into(), "ready".into())),
+                reason: "".into(),
+                preview: None,
+            },
+            Request::Effects,
+            Request::TakeEffect { id: 4, number: 2 },
+            Request::EffectDone { id: 4, number: 2 },
+            Request::Audit { after: 7 },
         ] {
             let b = req.encode(5);
             assert_eq!(Request::decode(&b[..b.len() - 1]), Err(Error::Malformed));
@@ -2619,6 +2972,9 @@ mod semantic_wire_tests {
             name: "Bruno".into(),
             base: 0,
             reason: "fine".into(),
+            agent: "Scribe".into(),
+            decide: true,
+            effect: true,
         }];
         for rep in [
             Reply::Proposed { proposal: 9 },
@@ -2630,6 +2986,38 @@ mod semantic_wire_tests {
             Reply::Exported {
                 size: 9,
                 seal: [3; 32],
+            },
+            Reply::Agent { agent: 3 },
+            Reply::Agents(alloc::vec![AgentInfo {
+                agent: 3,
+                name: "Scribe".into(),
+                ended: true,
+                objects: alloc::vec![(1, true)],
+            }]),
+            Reply::Effects(alloc::vec![EffectInfo {
+                id: 1,
+                number: 2,
+                key: [6; 16],
+                to: "supplier".into(),
+                message: "ready".into(),
+            }]),
+            Reply::Audit {
+                items: What::ALL
+                    .into_iter()
+                    .zip(1..)
+                    .map(|(what, at)| AuditLine {
+                        at,
+                        time: 5,
+                        id: 1,
+                        object: "Doc".into(),
+                        number: 2,
+                        what,
+                        who: "Anna".into(),
+                        agent: "Scribe".into(),
+                        reason: "why".into(),
+                    })
+                    .collect(),
+                next: 6,
             },
             Reply::Plan {
                 token: [1; 32],
@@ -2652,6 +3040,7 @@ mod semantic_wire_tests {
                 .map(|(verdict, at)| PlanItem {
                     at,
                     baseline: at % 2 == 0,
+                    theirs: at % 3 == 0,
                     name: "X".into(),
                     verdict,
                 })
@@ -2709,6 +3098,9 @@ mod semantic_wire_tests {
             schema: Some((0..32).map(|i| (key(i), rule)).collect()),
             digest: [9; 32],
             impact: alloc::vec![Impact { id: 1, distance: 1 }; MAX_ENTRIES],
+            agent: "a".repeat(MAX_NAME),
+            affects: 256,
+            effect: Some(("t".repeat(MAX_NAME), "m".repeat(agent::MAX_MESSAGE))),
         }
     }
 

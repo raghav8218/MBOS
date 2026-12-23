@@ -8,7 +8,7 @@ journal and serve one person's disk; this moves a part of the model between inst
 1. **A bundle is a small model of its own.** One file of at most 8 MiB: objects numbered from
    1, each with every revision, its names, fields, links, type, definition and trash state,
    the baselines the person sees, and for each revision who made it, when, from where, why
-   and who approved it. It ends with the SHA-256 of all before it. Its decoder accepts only
+   and, for who may change the object, who approved it and for which agent. It ends with the SHA-256 of all before it. Its decoder accepts only
    what is a valid model by itself: every link, pin and type resolved inside it.
 2. **Only what the person may read.** Export is everything readable, or chosen documents and
    what any revision of them leads to. A link to something hidden is left out, as in every
@@ -29,17 +29,19 @@ journal and serve one person's disk; this moves a part of the model between inst
    is approved like any other, by another person. Intermediate revisions are not proposed.
 6. **All or nothing.** The bundle enters the journal in pieces of at most 512 KiB, each
    appended and synced; they mean nothing until the `Import` record that names its digest.
-   Pieces without it are dropped on replay, and cut off when they end the journal.
+   Pieces without it are dropped on replay, and cut off when they end the journal. An import
+   that does not fit the memory or the journal is refused before the first piece.
    The commit carries a token keyed with modeld's secret over bundle, person, grant and
    journal head: after any other change it is `Conflict`.
 7. **Idempotent.** What is here with the same content, or in a later state, needs nothing; an
    import with nothing to do is refused and records nothing.
 8. **Another person's copy is not mentioned.** Matching looks only at what the importer may
-   read. Otherwise they get their own copy, private to them; owners, shares and approval
+   read, and takes their own copy first, then one they may change; the plan says when what it
+   updates belongs to someone else. Otherwise they get their own copy, private to them; owners, shares and approval
    settings do not travel, since persons are local.
 9. **Claims stay claims.** The importer is the author of the imported revisions on record
    here. What the bundle says of their making is kept beside it and shown as the bundle's
-   word.
+   word. A revision said to restore another one must hold the same content.
 10. Export and import need a broad write channel: viewers and one-document channels are
     refused. **Transfer** (`/bin/transfer`) is the application.
 
@@ -52,6 +54,13 @@ journal and serve one person's disk; this moves a part of the model between inst
 - Object numbers of the source are in the bundle, as they are in every application: gaps
   tell that other objects exist, not what they are.
 - An importer who may read an object only in part and updates it keeps the hidden links.
+- Reviewed independently after the first version was on `master`. Found and fixed: an import
+  too large for memory left its pieces in the journal; planning took quadratic time on a
+  hostile bundle; an update could go into another person's shared copy instead of one's own;
+  a bundle could claim a restoration that was none; a reader learned who had approved; a
+  proposal that could not be approved. Import records made by `master` between `4e04904` and
+  this fix are replayed by the corrected rules; no such journal is known.
+- Reading a bundle takes up to about seven times its size in memory while it is planned.
 - Residual: 8 MiB for one bundle and two persons transferring at once; a larger model goes in
   parts. A conflict is not merged: one compares and edits by hand. A bundle
   takes its own size of the journal, for good, whatever part of it was needed.

@@ -65,6 +65,19 @@ Share is also Ctrl+U. Not private: files in Home (`/data/home`), and the disk im
 `proposals` (hostile clients) and three power cuts during approvals; the desktop e2e
 (screenshots mbos-32 to mbos-36).
 
+**Agents** ([ADR-0033](adr/0033-arm64-governed-agents.md)) work on a document you give them and
+decide nothing. In **Agent grants** (launcher) type a name, pick a document and press **Give
+and start**: a scripted agent reads that document and proposes a field `riassunto` with its
+first line. In **Approvals** read what it changes and what follows from it, then approve or
+refuse; for a document that requires approval another person has to. With a text field
+`avvisa` naming a receiver, **Start again** (Ctrl+R) makes it propose to send the summary:
+approved, it is written once to `/data/home/Outbox`, a stand-in for the outside world, and
+never if the document changed after the approval. **End its grant** (Ctrl+D) leaves it nothing.
+Approvals with nothing chosen shows who proposed, approved, refused and carried out what.
+The grant limits what an agent can do with documents, not what a program can do with files
+in Home or the network. Tests: `model-test.py` phases `agents` and `agents-again`; desktop e2e
+screenshots mbos-49 to mbos-52.
+
 **Export and import** ([ADR-0032](adr/0032-arm64-export-and-import.md)) are in **Transfer**
 (launcher). To take documents to another installation:
 

@@ -35,7 +35,8 @@ fn target(change: &Change) -> u64 {
         | Change::Unshare { id, .. }
         | Change::Govern { id, .. }
         | Change::Propose { id, .. }
-        | Change::ProposeObject { id, .. } => *id,
+        | Change::ProposeObject { id, .. }
+        | Change::AgentPropose { id, .. } => *id,
         // These name no single object; they are never previewed.
         Change::Account { .. }
         | Change::Password { .. }
@@ -47,6 +48,9 @@ fn target(change: &Change) -> u64 {
         | Change::Baseline { .. }
         | Change::RestoreBaseline { .. }
         | Change::Instance { .. }
+        | Change::Agent { .. }
+        | Change::AgentEnd { .. }
+        | Change::Outcome { .. }
         | Change::ImportPart { .. }
         | Change::Import { .. } => 0,
     }
@@ -129,6 +133,10 @@ pub fn validate(
             binding = Some(*b);
         }
         Change::ProposeObject {
+            candidate: Candidate::Edit(d),
+            ..
+        }
+        | Change::AgentPropose {
             candidate: Candidate::Edit(d),
             ..
         } => {

@@ -45,6 +45,7 @@ launcher grant, Editor object mode, xtask phase) and MBOS's own sources from
 | `mbos/user/baselines` | `/bin/baselines`, opened from Documents: named baselines, their contents, comparison and restore (ADR-0029). |
 | `mbos/user/review` | `/bin/review`, "Approvals" in the launcher: what waits for this person, the whole change, approve or refuse (ADR-0030); the only app with the `approve` capability in `apps.conf` (ADR-0031). |
 | `mbos/user/transfer` | `/bin/transfer`, "Transfer" in the launcher: exports what this person may read to a file, shows what importing one would do, imports it (ADR-0032). |
+| `mbos/user/agents`, `mbos/user/scribe` | `/bin/agents`, "Agent grants" in the launcher: gives an agent a document, starts it, ends its grant; `/bin/scribe`, a scripted agent (ADR-0033). |
 | `mbos/user/mbos-test` | `/bin/mbos-test`, guest acceptance driven by `arm64/model-test.py`. |
 | `mbos/xtask/e2e_mbos.rs` | `cargo xtask e2e --only mbos`, the graphical vertical slice. |
 

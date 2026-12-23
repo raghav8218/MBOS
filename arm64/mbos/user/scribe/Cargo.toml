@@ -1,0 +1,14 @@
+[package]
+name = "scribe"
+version = "0.1.0"
+edition = "2024"
+
+[[bin]]
+name = "scribe"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+vibe-rt = { workspace = true }
+mbos-client = { workspace = true }

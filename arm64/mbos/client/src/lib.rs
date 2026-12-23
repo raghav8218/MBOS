@@ -10,6 +10,8 @@
 //! message.
 extern crate alloc;
 
+pub mod outbox;
+
 use alloc::vec::Vec;
 
 use alloc::string::String;
@@ -185,6 +187,17 @@ pub struct Client {
     seq: u32,
     /// `Changed { id, rev }` notices received and not yet taken ([`Client::take_changes`]).
     changes: Vec<(u64, u64)>,
+}
+
+/// What an agent asks for (ADR-0033).
+#[derive(Clone, Debug)]
+pub enum Asked {
+    Change(model::governance::Draft),
+    /// `message` sent to `to`, outside the system.
+    Effect {
+        to: String,
+        message: String,
+    },
 }
 
 impl Client {
@@ -567,6 +580,150 @@ impl Client {
     pub fn import(&mut self, token: [u8; 32]) -> core::result::Result<(), Failure> {
         match self.call(&Request::Import { token })? {
             Reply::Done => Ok(()),
+            _ => Err(Failure::Protocol),
+        }
+    }
+
+    /// A new agent of this person, which may read `objects` and propose changes of those
+    /// marked so (ADR-0033). Its number.
+    pub fn grant_agent(
+        &mut self,
+        name: &str,
+        objects: &[(u64, bool)],
+    ) -> core::result::Result<u32, Failure> {
+        let req = Request::GrantAgent {
+            name: name.into(),
+            objects: objects.into(),
+        };
+        match self.call(&req)? {
+            Reply::Agent { agent } => Ok(agent),
+            _ => Err(Failure::Protocol),
+        }
+    }
+
+    pub fn end_agent(&mut self, agent: u32) -> core::result::Result<(), Failure> {
+        match self.call(&Request::EndAgent { agent })? {
+            Reply::Done => Ok(()),
+            _ => Err(Failure::Protocol),
+        }
+    }
+
+    pub fn agents(&mut self) -> core::result::Result<Vec<model::proto::AgentInfo>, Failure> {
+        match self.call(&Request::Agents)? {
+            Reply::Agents(v) => Ok(v),
+            _ => Err(Failure::Protocol),
+        }
+    }
+
+    /// The only channel to give the program that is to be `agent`.
+    pub fn delegate_agent(&mut self, agent: u32) -> core::result::Result<Handle, Failure> {
+        match self.exchange(&Request::DelegateAgent { agent })? {
+            (Reply::Session, mut hs) if hs.len() == 1 => Ok(hs.pop().unwrap()),
+            _ => Err(Failure::Protocol),
+        }
+    }
+
+    /// As an agent: what `change` of `id` on revision `base` would affect, among what it
+    /// may read, and the token to propose exactly that with [`Client::agent_propose`].
+    pub fn agent_preview(
+        &mut self,
+        id: u64,
+        base: u64,
+        change: &Asked,
+        reason: &str,
+    ) -> core::result::Result<([u8; 32], Vec<model::graph::Impact>), Failure> {
+        match self.agent_asks(id, base, change, reason, None)? {
+            Reply::Preview { head, impact } => Ok((head, impact)),
+            _ => Err(Failure::Protocol),
+        }
+    }
+
+    /// As an agent: proposes what was previewed; the proposal's number on the object.
+    pub fn agent_propose(
+        &mut self,
+        id: u64,
+        base: u64,
+        change: &Asked,
+        reason: &str,
+        preview: [u8; 32],
+    ) -> core::result::Result<u64, Failure> {
+        match self.agent_asks(id, base, change, reason, Some(preview)) {
+            Err(Failure::Proposed(n)) => Ok(n),
+            Ok(_) => Err(Failure::Protocol),
+            Err(f) => Err(f),
+        }
+    }
+
+    fn agent_asks(
+        &mut self,
+        id: u64,
+        base: u64,
+        change: &Asked,
+        reason: &str,
+        preview: Option<[u8; 32]>,
+    ) -> core::result::Result<Reply, Failure> {
+        use model::governance::Content;
+        use model::proto::Staged;
+        let (mut draft, effect) = match change {
+            Asked::Change(d) => (d.clone(), None),
+            Asked::Effect { to, message } => {
+                (Default::default(), Some((to.clone(), message.clone())))
+            }
+        };
+        let (content, bytes) = match draft.content.take() {
+            None => (Staged::None, Vec::new()),
+            Some(Content::Text(t)) => (Staged::Text, t.into_bytes()),
+            Some(Content::Bytes(b)) => (Staged::File, b),
+        };
+        if content != Staged::None {
+            self.stage_bytes(&bytes)?;
+        }
+        self.call(&Request::AgentPropose {
+            id,
+            base,
+            draft,
+            content,
+            effect,
+            reason: reason.into(),
+            preview,
+        })
+    }
+
+    /// The approved effects not known to have been carried out (Approvals only).
+    pub fn effects(&mut self) -> core::result::Result<Vec<model::proto::EffectInfo>, Failure> {
+        match self.call(&Request::Effects)? {
+            Reply::Effects(v) => Ok(v),
+            _ => Err(Failure::Protocol),
+        }
+    }
+
+    /// Carries out the approved effect `number` of `id` with `send`, which is told the
+    /// effect's key and must do nothing for a key it has had: this may be called again
+    /// after any interruption. `Conflict`: the document changed, nothing is sent, ever.
+    pub fn carry_out(
+        &mut self,
+        id: u64,
+        number: u64,
+        send: impl FnOnce(&model::proto::EffectInfo) -> bool,
+    ) -> core::result::Result<(), Failure> {
+        let Reply::Effects(v) = self.call(&Request::TakeEffect { id, number })? else {
+            return Err(Failure::Protocol);
+        };
+        let e = v.first().ok_or(Failure::Protocol)?;
+        if !send(e) {
+            return Err(Failure::Service(model::Error::Unavailable));
+        }
+        match self.call(&Request::EffectDone { id, number })? {
+            Reply::Done => Ok(()),
+            _ => Err(Failure::Protocol),
+        }
+    }
+
+    /// The newest steps of the proposals this person may see (one answer's worth), and
+    /// whether there are more.
+    pub fn audit(&mut self) -> core::result::Result<(Vec<model::proto::AuditLine>, bool), Failure> {
+        match self.call(&Request::Audit { after: 0 })? {
+            Reply::Audit { items, next } => Ok((items, next != 0)),
             _ => Err(Failure::Protocol),
         }
     }

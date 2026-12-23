@@ -9,9 +9,10 @@ use alloc::{format, string::String, vec::Vec};
 
 use vibe_text::diff::{Change, diff_lines};
 
+use crate::agent::What;
 use crate::baseline::Part;
 use crate::bundle::{Verdict, Why};
-use crate::proto::{Pending, PlanItem, Review};
+use crate::proto::{AuditLine, Pending, PlanItem, Review};
 use crate::schema::Schema;
 use crate::semantic::{Properties, Reference, Value};
 use vibe_crypto::hash::{Hash, Sha256};
@@ -199,6 +200,10 @@ fn quoted(s: &str) -> String {
 
 /// What an import does, in words, the important first; the last line says what stays out.
 pub fn import(items: &[PlanItem]) -> String {
+    let whose = |i: &PlanItem| match i.theirs {
+        true => " of another person's document: they will read it",
+        false => "",
+    };
     let mut out = String::new();
     let mut section = |title: &str, line: &dyn Fn(&PlanItem) -> Option<String>| {
         let lines: Vec<String> = items
@@ -244,12 +249,12 @@ pub fn import(items: &[PlanItem]) -> String {
     section(
         "Proposed: they require approval here",
         &|i| match i.verdict {
-            Verdict::Propose { from } => Some(format!(": on revision {from}")),
+            Verdict::Propose { from } => Some(format!(": on revision {from}{}", whose(i))),
             _ => None,
         },
     );
     section("Updated", &|i| match i.verdict {
-        Verdict::Update { from, to } => Some(format!(": revision {from} -> {to}")),
+        Verdict::Update { from, to } => Some(format!(": revision {from} -> {to}{}", whose(i))),
         _ => None,
     });
     section("Created, private to you", &|i| {
@@ -261,6 +266,39 @@ pub fn import(items: &[PlanItem]) -> String {
         Verdict::Waiting => Some(": already proposed".into()),
         _ => None,
     });
+    out
+}
+
+/// The steps of proposals, one a line, for a person to read. `when` writes a time.
+pub fn audit(lines: &[AuditLine], when: &dyn Fn(u64) -> String) -> String {
+    let mut out = String::new();
+    for l in lines {
+        let did = match l.what {
+            What::Proposed => "proposed by",
+            What::Approved => "approved by",
+            What::Refused => "refused by",
+            What::Withdrawn => "withdrawn by",
+            What::Stale => "out of date after a change by",
+            What::Started => "begun by",
+            What::Done => "carried out by",
+        };
+        let agent = match (l.what, l.agent.is_empty()) {
+            (_, true) => String::new(),
+            (What::Proposed, _) => format!(" through the agent {}", quoted(&l.agent)),
+            _ => format!(" (agent {})", quoted(&l.agent)),
+        };
+        let reason = match l.reason.is_empty() {
+            true => String::new(),
+            false => format!(": {}", visible(&l.reason)),
+        };
+        out.push_str(&format!(
+            "{} \u{b7} {} proposal {} {did} {}{agent}{reason}\n",
+            when(l.time),
+            quoted(&l.object),
+            l.number,
+            visible(&l.who),
+        ));
+    }
     out
 }
 
@@ -297,6 +335,27 @@ pub fn proposal(
         out.push_str(&s);
         out.push('\n');
     };
+    if !r.agent.is_empty() {
+        let mut by = format!("Proposed by the agent {}.", quoted(&r.agent));
+        if r.effect.is_none() {
+            by.push_str(&match r.affects {
+                0 => " Of what follows from it, the agent could see nothing.".into(),
+                1 => " Of what follows from it, the agent could see 1 document.".into(),
+                n => format!(" Of what follows from it, the agent could see {n} documents."),
+            });
+        }
+        say(by);
+    }
+    if let Some((to, message)) = &r.effect {
+        say(format!("Send to {}, outside this system:", quoted(to)));
+        say(String::new());
+        message
+            .lines()
+            .for_each(|l| say(format!("  {}", visible(l))));
+        say(String::new());
+        say("The document itself does not change. If it changes first, nothing is sent.".into());
+        return out;
+    }
     if r.base == 0 {
         say("Stop requiring approval: changes are saved directly again.".into());
         return out;
@@ -533,10 +592,75 @@ mod tests {
     }
 
     #[test]
+    fn the_audit_names_person_and_agent_and_hides_nothing_unseen() {
+        let line = |what, agent: &str, reason: &str| AuditLine {
+            at: 1,
+            time: 5,
+            id: 2,
+            object: "Do\u{202e}c".into(),
+            number: 3,
+            what,
+            who: "Anna".into(),
+            agent: agent.into(),
+            reason: reason.into(),
+        };
+        let lines = [
+            line(What::Approved, "", ""),
+            line(What::Proposed, "Scribe", "why"),
+            line(What::Refused, "Scribe", ""),
+        ];
+        let doc = "T5 \u{b7} \u{201c}Do<U+202E>c\u{201d} proposal 3";
+        assert_eq!(
+            audit(&lines, &|t| format!("T{t}")),
+            format!(
+                "{doc} approved by Anna\n\
+                 {doc} proposed by Anna through the agent \u{201c}Scribe\u{201d}: why\n\
+                 {doc} refused by Anna (agent \u{201c}Scribe\u{201d})\n"
+            )
+        );
+    }
+
+    #[test]
+    fn an_effect_is_shown_as_what_is_sent() {
+        let r = Review {
+            base: 1,
+            by: 7,
+            reason: String::new(),
+            restores: 0,
+            parts: Vec::new(),
+            blind: false,
+            is_file: false,
+            was: ("Doc".into(), "".into(), false),
+            more: false,
+            name: "Doc".into(),
+            collection: "".into(),
+            trashed: false,
+            properties: Properties::new(),
+            binding: None,
+            schema: None,
+            digest: [0; 32],
+            impact: Vec::new(),
+            agent: "Scribe".into(),
+            affects: 0,
+            effect: Some(("supplier".into(), "one\ntwo\u{200b}".into())),
+        };
+        let text = proposal(&Before::default(), &r, &[], &|_| None);
+        for want in [
+            "agent \u{201c}Scribe\u{201d}",
+            "Send to \u{201c}supplier\u{201d}",
+            "  one\n  two<U+200B>\n",
+            "nothing is sent",
+        ] {
+            assert!(text.contains(want), "{want}: {text}");
+        }
+    }
+
+    #[test]
     fn an_import_says_what_stays_out_first() {
         let item = |name: &str, verdict| PlanItem {
             at: 1,
             baseline: name == "B",
+            theirs: name == "U",
             name: name.into(),
             verdict,
         };
@@ -553,7 +677,8 @@ mod tests {
             at("\u{201c}X\u{201d}: different after revision 2") < at("Not imported (1)")
                 && at("Baseline \u{201c}B\u{201d}: it needs")
                     < at("\u{201c}G\u{201d}: on revision 4")
-                && at("revision 1 -> 3") < at("Created, private to you (1)")
+                && at("revision 1 -> 3 of another person's document")
+                    < at("Created, private to you (1)")
                 && at("\u{201c}New\u{201d}") < at("the same is here")
         );
     }
@@ -621,6 +746,9 @@ mod tests {
             ])),
             digest: [0; 32],
             impact: alloc::vec![crate::graph::Impact { id: 7, distance: 2 }],
+            agent: String::new(),
+            affects: 0,
+            effect: None,
         };
         let name = |id| (id != 7).then(|| format!("n{id}"));
         assert_eq!(

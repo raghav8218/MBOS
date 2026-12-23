@@ -221,6 +221,13 @@ if os.path.exists(img):
     os.remove(img)
 phase("hardening")
 
+# Agents (ADR-0033): the denial matrix, then an interrupted effect across a reboot.
+img = os.path.join(out, "agents-disk.img")
+if os.path.exists(img):
+    os.remove(img)
+phase("agents")
+phase("agents-again")
+
 # Export and import (ADR-0032): the bundle made on one disk is carried by the host to a new
 # one; then power cuts while bundles of several MiB are imported.
 img = os.path.join(out, "transfer-source.img")

@@ -2006,7 +2006,7 @@ pub fn run_thread_demo(
         .and_then(|o| o.latest().properties.get("preventivo"));
     r.check(
         rp.torn == 0
-            && rp.records == 23
+            && rp.records == 24
             && rp.store.get(4).is_some_and(|o| o.revision() == 2)
             && quote_pin == Some(&Value::Reference(Reference { id: 4, revision: 1 })),
         || {

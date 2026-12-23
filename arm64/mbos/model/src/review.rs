@@ -7,12 +7,17 @@
 //! (controls, direction overrides, zero-width) are written out ([`visible`]).
 use alloc::{format, string::String, vec::Vec};
 
-use crate::baseline::Part;
-use crate::semantic::{Properties, Value};
+use vibe_text::diff::{Change, diff_lines};
 
-/// Most line pairs compared for the shortest diff; past it the changed middle is shown as
-/// all old lines, then all new ones: longer, never less.
-const MAX_WORK: usize = 4 << 20;
+use crate::baseline::Part;
+use crate::proto::Review;
+use crate::schema::Schema;
+use crate::semantic::{Properties, Reference, Value};
+use vibe_crypto::hash::{Hash, Sha256};
+
+/// Most work spent on the shortest diff; past it the changed middle is shown as all old
+/// lines, then all new ones: longer, never less.
+const MAX_WORK: u64 = 4 << 20;
 /// Unchanged lines shown around a change.
 const CONTEXT: usize = 2;
 
@@ -23,58 +28,27 @@ pub enum Line<'a> {
     New(&'a str),
 }
 
-/// The lines of `old` and `new` (split at `\n`) in order, each marked.
+/// The lines of `old` and `new` (split at `\n`) in order, each marked. The comparison is
+/// upstream's (`vibe_text::diff`); texts it cannot take whole are all old, then all new.
 pub fn lines<'a>(old: &'a str, new: &'a str) -> Vec<Line<'a>> {
     let (a, b): (Vec<&str>, Vec<&str>) = (old.split('\n').collect(), new.split('\n').collect());
-    let head = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
-    let (ra, rb) = (&a[head..], &b[head..]);
-    let tail = ra
-        .iter()
-        .rev()
-        .zip(rb.iter().rev())
-        .take_while(|(x, y)| x == y)
-        .count();
-    let (ma, mb) = (&ra[..ra.len() - tail], &rb[..rb.len() - tail]);
-    let mut out: Vec<Line> = a[..head].iter().map(|l| Line::Same(l)).collect();
-    middle(ma, mb, &mut out);
-    out.extend(ra[ra.len() - tail..].iter().map(|l| Line::Same(l)));
+    let bytes = |v: &[&'a str]| v.iter().map(|l| l.as_bytes()).collect::<Vec<_>>();
+    let changes = match diff_lines(&bytes(&a), &bytes(&b), MAX_WORK) {
+        Ok(d) => d.changes,
+        Err(_) => alloc::vec![Change {
+            a: 0..a.len(),
+            b: 0..b.len(),
+        }],
+    };
+    let (mut out, mut at) = (Vec::with_capacity(a.len()), 0);
+    for c in changes {
+        out.extend(a[at..c.a.start].iter().map(|l| Line::Same(l)));
+        out.extend(a[c.a.clone()].iter().map(|l| Line::Old(l)));
+        out.extend(b[c.b].iter().map(|l| Line::New(l)));
+        at = c.a.end;
+    }
+    out.extend(a[at..].iter().map(|l| Line::Same(l)));
     out
-}
-
-/// The longest common subsequence of two short runs, by the usual table.
-fn middle<'a>(a: &[&'a str], b: &[&'a str], out: &mut Vec<Line<'a>>) {
-    let width = b.len() + 1;
-    if a.is_empty() || b.is_empty() || a.len().saturating_mul(width) > MAX_WORK {
-        out.extend(a.iter().map(|l| Line::Old(l)));
-        out.extend(b.iter().map(|l| Line::New(l)));
-        return;
-    }
-    // common[i * width + j]: the longest common run of a[i..] and b[j..].
-    let mut common = alloc::vec![0u16; (a.len() + 1) * width];
-    for i in (0..a.len()).rev() {
-        for j in (0..b.len()).rev() {
-            common[i * width + j] = if a[i] == b[j] {
-                common[(i + 1) * width + j + 1].saturating_add(1)
-            } else {
-                common[(i + 1) * width + j].max(common[i * width + j + 1])
-            };
-        }
-    }
-    let (mut i, mut j) = (0, 0);
-    while i < a.len() && j < b.len() {
-        if a[i] == b[j] {
-            out.push(Line::Same(a[i]));
-            (i, j) = (i + 1, j + 1);
-        } else if common[(i + 1) * width + j] >= common[i * width + j + 1] {
-            out.push(Line::Old(a[i]));
-            i += 1;
-        } else {
-            out.push(Line::New(b[j]));
-            j += 1;
-        }
-    }
-    out.extend(a[i..].iter().map(|l| Line::Old(l)));
-    out.extend(b[j..].iter().map(|l| Line::New(l)));
 }
 
 /// `s` with every character that is not seen as itself written as `<U+XXXX>`.
@@ -193,6 +167,141 @@ pub fn fields(
                 out.push(format!("{key}: {a} -> {b}"));
             }
             _ => {}
+        }
+    }
+    out
+}
+
+/// SHA-256 of a file's content, as told to a reviewer: which file it is.
+pub fn fingerprint(data: &[u8]) -> String {
+    let mut h = Sha256::new();
+    h.update(data);
+    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// An object as it is now, for [`proposal`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Before {
+    pub name: String,
+    pub collection: String,
+    pub trashed: bool,
+    pub properties: Properties,
+    pub binding: Option<Reference>,
+    pub schema: Option<Schema>,
+    /// Its text, or its file's bytes (`is_file`).
+    pub content: Vec<u8>,
+    pub is_file: bool,
+}
+
+/// Everything proposal `r` changes in an object that is `now`, both values of each part,
+/// and what follows it. `content` is what the object would hold.
+pub fn proposal(now: &Before, r: &Review, content: &[u8], name: &dyn Fn(u64) -> String) -> String {
+    let mut out = String::new();
+    let mut say = |s: String| {
+        out.push_str(&s);
+        out.push('\n');
+    };
+    let quoted = |s: &str| match s {
+        "" => "none".into(),
+        s => format!("\u{201c}{}\u{201d}", visible(s)),
+    };
+    if r.base == 0 {
+        say("Stop requiring approval: changes are saved directly again.".into());
+        return out;
+    }
+    if r.restores != 0 {
+        say(format!("Repeats revision {}.", r.restores));
+    }
+    if r.blind {
+        say("Part of this change concerns something that is not shared with you: you cannot approve it. Ask the proposer to share it, or refuse.".into());
+    }
+    if now.name != r.name {
+        say(format!(
+            "Name: {} -> {}",
+            quoted(&now.name),
+            quoted(&r.name)
+        ));
+    }
+    if now.collection != r.collection {
+        let (a, b) = (quoted(&now.collection), quoted(&r.collection));
+        say(format!("Collection: {a} -> {b}"));
+    }
+    if now.trashed != r.trashed {
+        say(if r.trashed {
+            "Moves to the Trash".into()
+        } else {
+            "Leaves the Trash".into()
+        });
+    }
+    if now.binding != r.binding {
+        let of = |b: &Option<Reference>| {
+            b.map_or("none".into(), |b| {
+                format!("{}, revision {}", visible(&name(b.id)), b.revision)
+            })
+        };
+        say(format!("Type: {} -> {}", of(&now.binding), of(&r.binding)));
+    }
+    if now.schema != r.schema {
+        let (none, kind) = (Schema::new(), |r: Option<&crate::schema::Rule>| {
+            r.map_or("none".into(), |r| {
+                format!("{:?}{}", r.kind, if r.required { ", required" } else { "" })
+            })
+        });
+        let (a, b) = (
+            now.schema.as_ref().unwrap_or(&none),
+            r.schema.as_ref().unwrap_or(&none),
+        );
+        let keys: alloc::collections::BTreeSet<&String> = a.keys().chain(b.keys()).collect();
+        for k in keys {
+            if a.get(k) != b.get(k) {
+                say(format!(
+                    "Type field {k}: {} -> {}",
+                    kind(a.get(k)),
+                    kind(b.get(k))
+                ));
+            }
+        }
+    }
+    for line in fields(&r.parts, &now.properties, &r.properties, name) {
+        say(line);
+    }
+    let file = r.parts.contains(&Part::File);
+    if file || r.parts.contains(&Part::Text) {
+        if file {
+            let of = |is_file: bool, b: &[u8]| {
+                if is_file {
+                    format!("file of {} bytes, SHA-256 {}", b.len(), fingerprint(b))
+                } else {
+                    format!("text of {} bytes", b.len())
+                }
+            };
+            say(format!("Before: {}", of(now.is_file, &now.content)));
+            say(format!("After:  {}", of(r.is_file, content)));
+        }
+        let lines = |is_file: bool, b: &[u8]| {
+            if is_file {
+                String::new()
+            } else {
+                String::from_utf8_lossy(b).into_owned()
+            }
+        };
+        let (old, new) = (lines(now.is_file, &now.content), lines(r.is_file, content));
+        if old != new {
+            say(String::new());
+            say("Text (- before, + after):".into());
+            say(text(&old, &new));
+        }
+    }
+    if r.impact.is_empty() {
+        say("No other document you can see follows it.".into());
+    } else {
+        say("Documents that follow it through live links:".into());
+        for i in &r.impact {
+            let steps = match i.distance {
+                1 => "direct".into(),
+                n => format!("{n} steps"),
+            };
+            say(format!("\u{2022} {} ({steps})", visible(&name(i.id))));
         }
     }
     out
@@ -329,5 +438,71 @@ mod tests {
                 "turn: link to Quote, revision 2 -> \u{201c}no\u{201d}",
             ]
         );
+    }
+
+    #[test]
+    fn a_proposal_is_shown_with_every_part_and_both_values() {
+        let rule = |required| crate::schema::Rule {
+            kind: crate::schema::Kind::Text,
+            required,
+        };
+        let now = Before {
+            name: "Contratto".into(),
+            properties: Properties::from([("costo".into(), Value::Integer(3))]),
+            content: b"uno\ndue".to_vec(),
+            schema: Some(Schema::from([("a".into(), rule(false))])),
+            ..Before::default()
+        };
+        let mut r = Review {
+            base: 2,
+            by: 1001,
+            reason: "".into(),
+            restores: 0,
+            parts: alloc::vec![Part::Text, Part::Field("costo".into()), Part::Name],
+            blind: false,
+            is_file: false,
+            name: "Contratto\u{202e}".into(),
+            collection: "Casa".into(),
+            trashed: true,
+            properties: Properties::from([("costo".into(), Value::Integer(9))]),
+            binding: Some(Reference { id: 5, revision: 2 }),
+            schema: Some(Schema::from([
+                ("a".into(), rule(true)),
+                ("b".into(), rule(false)),
+            ])),
+            digest: [0; 32],
+            impact: alloc::vec![crate::graph::Impact { id: 7, distance: 2 }],
+        };
+        let name = |id| format!("n{id}");
+        assert_eq!(
+            proposal(&now, &r, b"uno\ntre", &name),
+            "Name: \u{201c}Contratto\u{201d} -> \u{201c}Contratto<U+202E>\u{201d}\n\
+             Collection: none -> \u{201c}Casa\u{201d}\nMoves to the Trash\n\
+             Type: none -> n5, revision 2\nType field a: Text -> Text, required\n\
+             Type field b: none -> Text\ncosto: 3 -> 9\n\nText (- before, + after):\n\
+             \u{20} uno\n- due\n+ tre\n\n\
+             Documents that follow it through live links:\n\u{2022} n7 (2 steps)\n"
+        );
+        r = Review {
+            parts: alloc::vec![Part::Text, Part::File],
+            is_file: true,
+            blind: true,
+            restores: 1,
+            impact: Vec::new(),
+            ..r
+        };
+        let shown = proposal(&now, &r, &[0, 1], &name);
+        for want in [
+            "Repeats revision 1.",
+            "you cannot approve it",
+            "Before: text of 7 bytes",
+            "After:  file of 2 bytes, SHA-256 b413f47d13ee2fe6c845b2ee141af81de858df4ec549a58b7970bb96645bc8d2",
+            "- uno\n- due",
+            "No other document",
+        ] {
+            assert!(shown.contains(want), "{want}: {shown}");
+        }
+        let end = Review { base: 0, ..r };
+        assert!(proposal(&now, &end, &[], &name).starts_with("Stop requiring approval"));
     }
 }

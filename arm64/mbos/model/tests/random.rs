@@ -425,6 +425,168 @@ fn run(seed: u64, steps: usize, monotone: bool) {
     }
 }
 
+/// Some object bound to some type at its current revision, with fields that fit it.
+fn fitting(g: &mut Rng, s: &Store) -> Option<Change> {
+    let types: Vec<(u64, &Schema)> = s
+        .objects
+        .iter()
+        .filter_map(|(id, o)| Some((*id, o.latest().schema.as_ref()?)))
+        .collect();
+    let (ty, schema) = *types.get(g.below(types.len() as u64) as usize)?;
+    let properties = schema
+        .iter()
+        .map(|(k, r)| {
+            let v = match r.kind {
+                Kind::Text => Value::Text(g.word()),
+                Kind::Integer => Value::Integer(7),
+                Kind::Boolean => Value::Boolean(true),
+                Kind::Reference => Value::Reference(Reference {
+                    id: ty,
+                    revision: 0,
+                }),
+            };
+            (k.clone(), v)
+        })
+        .collect();
+    let id = 1 + g.below(s.next_id() - 1);
+    Some(Change::BindSchema {
+        id,
+        base: s.get(id)?.revision(),
+        binding: Reference {
+            id: ty,
+            revision: s.get(ty)?.revision(),
+        },
+        properties,
+    })
+}
+
+/// A direct change and the same change proposed and approved are accepted or refused alike
+/// and leave the same object; a refused proposal and a pending one change nothing.
+#[test]
+fn an_approved_proposal_does_exactly_what_the_direct_change_would() {
+    const ANNA: u32 = 1000;
+    const BRUNO: u32 = 1001;
+    let rec = |principal, change| Record {
+        stamp: None,
+        principal,
+        change,
+    };
+    let account = |principal, name: &str| Change::Account {
+        principal,
+        name: name.into(),
+        admin: principal == ANNA,
+        salt: [1; 16],
+        iterations: 1,
+        hash: [2; 32],
+    };
+    let (mut same, mut refused, mut kinds) = (0, 0, [0; 7]);
+    for seed in 1..=cases() {
+        let mut g = Rng(seed.wrapping_mul(0x51_7C_C1_B7_27_22_0A_95) | 1);
+        let mut s = Store::default();
+        let mut log = vec![
+            rec(1, account(ANNA, "Anna")),
+            rec(ANNA, account(BRUNO, "Bruno")),
+        ];
+        for _ in 0..60 {
+            log.push(rec(ANNA, change(&mut g, &s)));
+            // Kept only if accepted.
+            s = Store::default();
+            log.retain(|r| s.apply(r.clone()).is_ok());
+        }
+        let twin = |extra: &[Record]| {
+            let mut s = Store::default();
+            for r in log.iter().chain(extra) {
+                let _ = s.apply(r.clone());
+            }
+            s
+        };
+        for _ in 0..40 {
+            let c = match fitting(&mut g, &s) {
+                Some(c) if g.chance(20) => c,
+                _ => change(&mut g, &s),
+            };
+            // An attribute is set on whatever is current.
+            const NOW: u64 = u64::MAX;
+            let Some((id, base, candidate)) = c.clone().into_candidate(NOW) else {
+                continue;
+            };
+            let Some(now) = s.get(id).map(|o| o.revision()) else {
+                continue;
+            };
+            // 0 is the base of ending governance only.
+            let base = match base {
+                0 => continue,
+                NOW => now,
+                b => b,
+            };
+            let mut direct = twin(&[]);
+            let done = direct.apply(rec(ANNA, c.clone()));
+            let mut proposed = twin(&[
+                rec(
+                    ANNA,
+                    Change::Share {
+                        id,
+                        to: BRUNO,
+                        edit: true,
+                    },
+                ),
+                rec(ANNA, Change::Govern { id, on: true }),
+            ]);
+            let before = proposed.get(id).unwrap().clone();
+            let asked = proposed.apply(rec(
+                ANNA,
+                Change::ProposeObject {
+                    id,
+                    base,
+                    candidate,
+                    reason: String::new(),
+                },
+            ));
+            assert_eq!(
+                proposed.get(id),
+                Some(&before),
+                "seed {seed}: applied early"
+            );
+            assert_eq!(
+                done.is_ok(),
+                asked.is_ok(),
+                "seed {seed}: {c:?}: {done:?} {asked:?}"
+            );
+            if done.is_err() {
+                assert_eq!(done.err(), asked.err(), "seed {seed}: {c:?}");
+                refused += 1;
+                continue;
+            }
+            let baseline = [0; 32];
+            let decide = Change::Decide {
+                proposal: proposed.governance.last,
+                approve: true,
+                baseline,
+            };
+            proposed.apply(rec(BRUNO, decide)).unwrap();
+            let (a, b) = (direct.get(id).unwrap(), proposed.get(id).unwrap());
+            assert!(
+                a.latest().same_content(b.latest())
+                    && (&a.name, &a.collection, a.trashed) == (&b.name, &b.collection, b.trashed),
+                "seed {seed}: {c:?}"
+            );
+            same += 1;
+            kinds[match c {
+                Change::Revise { .. } => 0,
+                Change::Bytes { .. } => 1,
+                Change::Properties { .. } => 2,
+                Change::DefineSchema { .. } => 3,
+                Change::BindSchema { .. } => 4,
+                _ => 5,
+            }] += 1;
+        }
+    }
+    assert!(
+        same > 100 && refused > 20 && kinds[..6].iter().all(|&k| k > 0),
+        "generator too narrow: {same} {refused} {kinds:?}"
+    );
+}
+
 fn cases() -> u64 {
     std::env::var("MBOS_RANDOM_CASES")
         .ok()

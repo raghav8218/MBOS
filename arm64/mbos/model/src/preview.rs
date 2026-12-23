@@ -4,6 +4,7 @@
 //! with durable append. A changed head conservatively invalidates the review.
 use crate::{
     Error,
+    governance::Candidate,
     graph::{self, Impact},
     journal::{self, Digest},
     semantic::Value,
@@ -33,7 +34,8 @@ fn target(change: &Change) -> u64 {
         | Change::Share { id, .. }
         | Change::Unshare { id, .. }
         | Change::Govern { id, .. }
-        | Change::Propose { id, .. } => *id,
+        | Change::Propose { id, .. }
+        | Change::ProposeObject { id, .. } => *id,
         // Person records name no object; they are never previewed.
         Change::Account { .. }
         | Change::Password { .. }
@@ -121,6 +123,14 @@ pub fn validate(
         } => {
             properties = Some(p);
             binding = Some(*b);
+        }
+        Change::ProposeObject {
+            candidate: Candidate::Edit(d),
+            ..
+        } => {
+            let now = store.get(id).map(|o| o.latest());
+            properties = d.properties.as_ref().or(now.map(|r| &r.properties));
+            binding = d.binding.or(now.and_then(|r| r.binding));
         }
         Change::Bytes { base, .. } if *base != 0 => {
             if let Some(o) = store.get(id) {

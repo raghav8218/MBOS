@@ -12,6 +12,7 @@ use alloc::vec::Vec;
 
 use crate::baseline::{self, Difference, End, Kind, Part};
 use crate::codec::{Reader, Writer};
+use crate::governance::Draft;
 use crate::store::{Field, Stamp, decode_pairs, encode_pairs};
 use crate::{Error, MAX_NAME};
 use crate::{
@@ -66,19 +67,6 @@ pub enum Request {
     },
     Impact {
         id: u64,
-    },
-    ProposeText {
-        id: u64,
-        base: u64,
-        text: String,
-        reason: String,
-    },
-    ReviewProposal {
-        proposal: u64,
-    },
-    ApproveProposal {
-        proposal: u64,
-        digest: [u8; 32],
     },
     ReadProperties {
         id: u64,
@@ -242,14 +230,47 @@ pub enum Request {
         id: u64,
         on: bool,
     },
-    /// Whether `id` requires approval, and its pending proposals. Answered by `Proposals`.
+    /// Whether `id` requires approval and, for who may change it, its pending proposals.
+    /// Answered by `Proposals`.
     Proposals {
         id: u64,
     },
+    /// Every pending proposal on an object the caller may change. Answered by `Waiting`.
+    Waiting,
+    /// One change of any parts of `id` that requires approval, as one proposal on revision
+    /// `base` (ADR-0030). `draft` carries no content: `text` or `file` says that the
+    /// appended parts are its new content. Answered by `Proposed`.
+    Propose {
+        id: u64,
+        base: u64,
+        draft: Draft,
+        content: Staged,
+    },
+    /// Everything proposal `number` of `id` changes, for another approver, with the digest
+    /// that approves exactly it. Answered by `Review`.
+    ReviewProposal {
+        id: u64,
+        number: u64,
+    },
+    /// Part of the content the proposal would give the object, from `offset`. Answered by
+    /// `Bytes` (`rev`: the revision it is based on).
+    ProposedContent {
+        id: u64,
+        number: u64,
+        offset: u32,
+    },
+    /// Approves the proposal exactly as reviewed. Answered by `Committed`; `Conflict` when
+    /// anything at all changed since the review.
+    ApproveProposal {
+        id: u64,
+        number: u64,
+        digest: [u8; 32],
+    },
     /// An approver refuses a pending proposal, or its proposer withdraws it. Answered by
-    /// `Done`. (A person reviews with `ReviewProposal` and approves with `ApproveProposal`.)
+    /// `Done`.
     RefuseProposal {
-        proposal: u64,
+        id: u64,
+        number: u64,
     },
     /// Freezes everything the caller may read now, outside the trash, as a baseline named
     /// `name` (ADR-0029); `shared`: other persons see it too, each only what they may read.
@@ -299,6 +320,15 @@ pub enum Request {
         path: String,
         head: [u8; 32],
     },
+}
+
+/// What the parts appended before a [`Request::Propose`] are.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Staged {
+    /// No new content (and no parts).
+    None,
+    Text,
+    File,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -413,16 +443,8 @@ pub fn page<T>(
 pub enum Reply {
     Listing(Vec<Entry>),
     Trace(Vec<Edge>),
-    Proposal {
-        proposal: u64,
-        id: u64,
-        base: u64,
-        principal: u32,
-        text: String,
-        reason: String,
-        digest: [u8; 32],
-        impact: Vec<Impact>,
-    },
+    Review(Review),
+    Waiting(Vec<Pending>),
     Properties {
         rev: u64,
         properties: Properties,
@@ -534,14 +556,48 @@ pub enum Reply {
     },
 }
 
-/// A pending proposal as listed: `base` 0 proposes to stop requiring approval.
+/// A pending proposal as listed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Pending {
-    pub proposal: u64,
+    pub id: u64,
+    /// Its object's name now.
+    pub object: String,
+    pub number: u64,
     pub by: u32,
+    /// The proposer's name.
     pub name: String,
+    /// The revision it changes; 0: it proposes to stop requiring approval.
     pub base: u64,
     pub reason: String,
+}
+
+/// Everything a proposal changes, as its reviewer may see it. The text or file itself is
+/// read with [`Request::ProposedContent`]; what is replaced, with the ordinary reads of
+/// revision `base`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Review {
+    pub base: u64,
+    pub by: u32,
+    pub reason: String,
+    /// The revision it repeats (0: none).
+    pub restores: u64,
+    pub parts: Vec<Part>,
+    /// Part of the change concerns something the reviewer may not see: it cannot be
+    /// approved by them (ADR-0030).
+    pub blind: bool,
+    /// The content it would have is a file, not text.
+    pub is_file: bool,
+    /// The object as it would be.
+    pub name: String,
+    pub collection: String,
+    pub trashed: bool,
+    pub properties: Properties,
+    pub binding: Option<Reference>,
+    pub schema: Option<crate::schema::Schema>,
+    /// What an approval must carry.
+    pub digest: [u8; 32],
+    /// What follows the object through live links, as the reviewer may see it.
+    pub impact: Vec<Impact>,
 }
 
 fn flag(b: u8) -> Result<bool, Error> {
@@ -576,14 +632,6 @@ impl Request {
                 .u64(reference.revision)
                 .u8(*incoming as u8),
             Request::Impact { id } => w.u8(15).u64(*id),
-            Request::ProposeText {
-                id,
-                base,
-                text,
-                reason,
-            } => w.u8(20).u64(*id).u64(*base).str(text).str(reason),
-            Request::ReviewProposal { proposal } => w.u8(21).u64(*proposal),
-            Request::ApproveProposal { proposal, digest } => w.u8(22).u64(*proposal).bytes(digest),
             Request::ReadProperties { id, rev } => w.u8(18).u64(*id).u64(*rev),
             Request::WriteProperties {
                 id,
@@ -645,7 +693,25 @@ impl Request {
             Request::WhoAmI => w.u8(38),
             Request::Govern { id, on } => w.u8(39).u64(*id).u8(*on as u8),
             Request::Proposals { id } => w.u8(40).u64(*id),
-            Request::RefuseProposal { proposal } => w.u8(41).u64(*proposal),
+            Request::Waiting => w.u8(48),
+            Request::Propose {
+                id,
+                base,
+                draft,
+                content,
+            } => {
+                w.u8(49).u64(*id).u64(*base).u8(*content as u8);
+                draft.encode(&mut w);
+                &mut w
+            }
+            Request::ReviewProposal { id, number } => w.u8(50).u64(*id).u64(*number),
+            Request::ProposedContent { id, number, offset } => {
+                w.u8(51).u64(*id).u64(*number).u32(*offset)
+            }
+            Request::ApproveProposal { id, number, digest } => {
+                w.u8(52).u64(*id).u64(*number).bytes(digest)
+            }
+            Request::RefuseProposal { id, number } => w.u8(53).u64(*id).u64(*number),
             Request::CreateBaseline { name, shared } => w.u8(42).str(name).u8(*shared as u8),
             Request::Baselines => w.u8(43),
             Request::OpenBaseline { baseline, after } => w.u8(44).u64(*baseline).u64(*after),
@@ -681,17 +747,6 @@ impl Request {
                 },
             },
             15 => Request::Impact { id: r.u64()? },
-            20 => Request::ProposeText {
-                id: r.u64()?,
-                base: r.u64()?,
-                text: r.str(CHUNK)?,
-                reason: r.str(MAX_NAME)?,
-            },
-            21 => Request::ReviewProposal { proposal: r.u64()? },
-            22 => Request::ApproveProposal {
-                proposal: r.u64()?,
-                digest: r.bytes(32)?.try_into().map_err(|_| Error::Malformed)?,
-            },
             18 => Request::ReadProperties {
                 id: r.u64()?,
                 rev: r.u64()?,
@@ -813,7 +868,44 @@ impl Request {
                 on: flag(r.u8()?)?,
             },
             40 => Request::Proposals { id: r.u64()? },
-            41 => Request::RefuseProposal { proposal: r.u64()? },
+            48 => Request::Waiting,
+            49 => {
+                let (id, base) = (r.u64()?, r.u64()?);
+                let content = match r.u8()? {
+                    0 => Staged::None,
+                    1 => Staged::Text,
+                    2 => Staged::File,
+                    _ => return Err(Error::Malformed),
+                };
+                let draft = Draft::decode(&mut r)?;
+                if draft.content.is_some() {
+                    return Err(Error::Malformed);
+                }
+                Request::Propose {
+                    id,
+                    base,
+                    draft,
+                    content,
+                }
+            }
+            50 => Request::ReviewProposal {
+                id: r.u64()?,
+                number: r.u64()?,
+            },
+            51 => Request::ProposedContent {
+                id: r.u64()?,
+                number: r.u64()?,
+                offset: r.u32()?,
+            },
+            52 => Request::ApproveProposal {
+                id: r.u64()?,
+                number: r.u64()?,
+                digest: r.bytes(32)?.try_into().map_err(|_| Error::Malformed)?,
+            },
+            53 => Request::RefuseProposal {
+                id: r.u64()?,
+                number: r.u64()?,
+            },
             42 => Request::CreateBaseline {
                 name: r.str(MAX_NAME)?,
                 shared: flag(r.u8()?)?,
@@ -893,6 +985,69 @@ fn decode_end(r: &mut Reader) -> Result<Option<End>, Error> {
     }))
 }
 
+fn encode_binding(w: &mut Writer, b: &Option<Reference>) {
+    match b {
+        Some(b) => w.u8(1).u64(b.id).u64(b.revision),
+        None => w.u8(0),
+    };
+}
+fn decode_binding(r: &mut Reader) -> Result<Option<Reference>, Error> {
+    Ok(if flag(r.u8()?)? {
+        Some(Reference {
+            id: r.u64()?,
+            revision: r.u64()?,
+        })
+    } else {
+        None
+    })
+}
+
+fn encode_schema(w: &mut Writer, s: &Option<crate::schema::Schema>) {
+    w.u8(s.is_some() as u8);
+    if let Some(s) = s {
+        crate::schema::encode(s, w);
+    }
+}
+fn decode_schema(r: &mut Reader) -> Result<Option<crate::schema::Schema>, Error> {
+    Ok(if flag(r.u8()?)? {
+        Some(crate::schema::decode(r)?)
+    } else {
+        None
+    })
+}
+
+fn encode_pending(w: &mut Writer, v: &[Pending]) {
+    w.u32(v.len() as u32);
+    for p in v {
+        w.u64(p.id)
+            .str(&p.object)
+            .u64(p.number)
+            .u32(p.by)
+            .str(&p.name)
+            .u64(p.base)
+            .str(&p.reason);
+    }
+}
+fn decode_pending(r: &mut Reader) -> Result<Vec<Pending>, Error> {
+    let n = r.u32()? as usize;
+    if n > crate::governance::MAX_PENDING {
+        return Err(Error::Malformed);
+    }
+    (0..n)
+        .map(|_| {
+            Ok(Pending {
+                id: r.u64()?,
+                object: r.str(MAX_NAME)?,
+                number: r.u64()?,
+                by: r.u32()?,
+                name: r.str(crate::acl::MAX_PERSON)?,
+                base: r.u64()?,
+                reason: r.str(MAX_NAME)?,
+            })
+        })
+        .collect()
+}
+
 /// Most aspects of one object that can differ: its fields on both sides (each a link and a
 /// plain value at most) and the six fixed ones.
 const MAX_PARTS: usize = 4 * semantic::MAX_PROPERTIES + 6;
@@ -965,25 +1120,25 @@ impl Reply {
         let mut w = Writer::default();
         w.u32(seq);
         match self {
-            Reply::Proposal {
-                proposal,
-                id,
-                base,
-                principal,
-                text,
-                reason,
-                digest,
-                impact,
-            } => {
-                w.u8(16)
-                    .u64(*proposal)
-                    .u64(*id)
-                    .u64(*base)
-                    .u32(*principal)
-                    .str(text)
-                    .str(reason)
-                    .bytes(digest);
-                encode_impact(&mut w, impact);
+            Reply::Review(v) => {
+                w.u8(32)
+                    .u64(v.base)
+                    .u32(v.by)
+                    .str(&v.reason)
+                    .u64(v.restores)
+                    .u8(v.blind as u8 | (v.trashed as u8) << 1 | (v.is_file as u8) << 2)
+                    .str(&v.name)
+                    .str(&v.collection)
+                    .bytes(&v.digest);
+                encode_parts(&mut w, &v.parts);
+                semantic::encode(&v.properties, &mut w);
+                encode_binding(&mut w, &v.binding);
+                encode_schema(&mut w, &v.schema);
+                encode_impact(&mut w, &v.impact);
+            }
+            Reply::Waiting(v) => {
+                w.u8(33);
+                encode_pending(&mut w, v);
             }
             Reply::Trace(edges) => {
                 w.u8(12).u32(edges.len() as u32);
@@ -1007,14 +1162,7 @@ impl Reply {
                 binding,
             } => {
                 w.u8(15).u64(*rev);
-                match binding {
-                    Some(b) => {
-                        w.u8(1).u64(b.id).u64(b.revision);
-                    }
-                    None => {
-                        w.u8(0);
-                    }
-                }
+                encode_binding(&mut w, binding);
                 semantic::encode(properties, &mut w);
             }
             Reply::Impact(impact) => {
@@ -1093,15 +1241,7 @@ impl Reply {
             }
             Reply::Schema { rev, schema } => {
                 w.u8(19).u64(*rev);
-                match schema {
-                    None => {
-                        w.u8(0);
-                    }
-                    Some(x) => {
-                        w.u8(1);
-                        crate::schema::encode(x, &mut w);
-                    }
-                }
+                encode_schema(&mut w, schema);
             }
             Reply::AsOf {
                 rev,
@@ -1197,14 +1337,8 @@ impl Reply {
                 }
             }
             Reply::Proposals { governed, pending } => {
-                w.u8(27).u8(*governed as u8).u32(pending.len() as u32);
-                for p in pending {
-                    w.u64(p.proposal)
-                        .u32(p.by)
-                        .str(&p.name)
-                        .u64(p.base)
-                        .str(&p.reason);
-                }
+                w.u8(27).u8(*governed as u8);
+                encode_pending(&mut w, pending);
             }
         }
         w.0
@@ -1290,11 +1424,7 @@ impl Reply {
             },
             19 => Reply::Schema {
                 rev: r.u64()?,
-                schema: match r.u8()? {
-                    0 => None,
-                    1 => Some(crate::schema::decode(&mut r)?),
-                    _ => return Err(Error::Malformed),
-                },
+                schema: decode_schema(&mut r)?,
             },
             18 => {
                 let (rev, name, first) = (r.u64()?, r.str(MAX_NAME)?, r.u64()?);
@@ -1409,21 +1539,35 @@ impl Reply {
                 }
                 Reply::Differences { items, next }
             }
-            27 => {
-                let governed = flag(r.u8()?)?;
-                let n = count(&mut r)?;
-                let mut pending = Vec::with_capacity(n);
-                for _ in 0..n {
-                    pending.push(Pending {
-                        proposal: r.u64()?,
-                        by: r.u32()?,
-                        name: r.str(crate::acl::MAX_PERSON)?,
-                        base: r.u64()?,
-                        reason: r.str(MAX_NAME)?,
-                    });
+            27 => Reply::Proposals {
+                governed: flag(r.u8()?)?,
+                pending: decode_pending(&mut r)?,
+            },
+            32 => {
+                let (base, by, reason) = (r.u64()?, r.u32()?, r.str(MAX_NAME)?);
+                let (restores, flags) = (r.u64()?, r.u8()?);
+                if flags > 7 {
+                    return Err(Error::Malformed);
                 }
-                Reply::Proposals { governed, pending }
+                Reply::Review(Review {
+                    base,
+                    by,
+                    reason,
+                    restores,
+                    blind: flags & 1 != 0,
+                    trashed: flags & 2 != 0,
+                    is_file: flags & 4 != 0,
+                    name: r.str(MAX_NAME)?,
+                    collection: r.str(MAX_NAME)?,
+                    digest: r.bytes(32)?.try_into().map_err(|_| Error::Malformed)?,
+                    parts: decode_parts(&mut r)?,
+                    properties: semantic::decode(&mut r)?,
+                    binding: decode_binding(&mut r)?,
+                    schema: decode_schema(&mut r)?,
+                    impact: decode_impact(&mut r)?,
+                })
             }
+            33 => Reply::Waiting(decode_pending(&mut r)?),
             12 => {
                 let n = count(&mut r)?;
                 let mut edges = Vec::with_capacity(n);
@@ -1451,30 +1595,13 @@ impl Reply {
             }
             15 => {
                 let rev = r.u64()?;
-                let binding = match r.u8()? {
-                    0 => None,
-                    1 => Some(Reference {
-                        id: r.u64()?,
-                        revision: r.u64()?,
-                    }),
-                    _ => return Err(Error::Malformed),
-                };
+                let binding = decode_binding(&mut r)?;
                 Reply::Properties {
                     rev,
                     binding,
                     properties: semantic::decode(&mut r)?,
                 }
             }
-            16 => Reply::Proposal {
-                proposal: r.u64()?,
-                id: r.u64()?,
-                base: r.u64()?,
-                principal: r.u32()?,
-                text: r.str(CHUNK)?,
-                reason: r.str(MAX_NAME)?,
-                digest: r.bytes(32)?.try_into().map_err(|_| Error::Malformed)?,
-                impact: decode_impact(&mut r)?,
-            },
             13 => Reply::Impact(decode_impact(&mut r)?),
             14 => Reply::Preview {
                 head: r.bytes(32)?.try_into().map_err(|_| Error::Malformed)?,
@@ -1500,8 +1627,6 @@ pub enum Control {
     },
     /// Ends the principal's access: its sessions fail on their next request.
     Revoke { principal: u32 },
-    /// Trusted launcher only: proposal-only or approval-only channel.
-    BindGovernance { principal: u32, approve: bool },
     /// Trusted launcher only, with two channel handles: the server end of a login channel
     /// (it accepts [`LoginRequest`]s only) and the write end of the launcher's notice
     /// channel, on which the service sends one [`SessionNotice`] per successful login.
@@ -1523,9 +1648,6 @@ impl Control {
                 .u32(*principal)
                 .u8(*write as u8 | (*backup as u8) << 1),
             Control::Revoke { principal } => w.u8(2).u32(*principal),
-            Control::BindGovernance { principal, approve } => {
-                w.u8(3).u32(*principal).u8(*approve as u8)
-            }
             Control::BindLogin => w.u8(4),
             Control::Logout { principal } => w.u8(5).u32(*principal),
         };
@@ -1550,14 +1672,6 @@ impl Control {
                     backup,
                 }
             }
-            3 => Control::BindGovernance {
-                principal: r.u32()?,
-                approve: match r.u8()? {
-                    0 => false,
-                    1 => true,
-                    _ => return Err(Error::Malformed),
-                },
-            },
             2 => Control::Revoke {
                 principal: r.u32()?,
             },
@@ -1571,10 +1685,6 @@ impl Control {
         match c {
             // 0 is nobody; SYSTEM is reserved for what the system ships.
             Control::Bind {
-                principal: 0 | crate::SYSTEM,
-                ..
-            }
-            | Control::BindGovernance {
                 principal: 0 | crate::SYSTEM,
                 ..
             }
@@ -2257,25 +2367,116 @@ mod semantic_wire_tests {
             Request::Govern { id: 4, on: true },
             Request::Govern { id: 4, on: false },
             Request::Proposals { id: 4 },
-            Request::RefuseProposal { proposal: 9 },
+            Request::Waiting,
+            Request::Propose {
+                id: 4,
+                base: 2,
+                draft: Draft {
+                    name: Some("Nuovo".into()),
+                    trashed: Some(false),
+                    ..Draft::default()
+                },
+                content: Staged::File,
+            },
+            Request::ReviewProposal { id: 4, number: 9 },
+            Request::ProposedContent {
+                id: 4,
+                number: 9,
+                offset: 7,
+            },
+            Request::ApproveProposal {
+                id: 4,
+                number: 9,
+                digest: [7; 32],
+            },
+            Request::RefuseProposal { id: 4, number: 9 },
         ] {
-            assert_eq!(Request::decode(&req.encode(5)), Ok((5, req)));
+            let b = req.encode(5);
+            assert_eq!(Request::decode(&b[..b.len() - 1]), Err(Error::Malformed));
+            assert_eq!(Request::decode(&b), Ok((5, req)));
         }
+        let inline = Request::Propose {
+            id: 4,
+            base: 2,
+            draft: Draft {
+                content: Some(crate::governance::Content::Text("x".into())),
+                ..Draft::default()
+            },
+            content: Staged::None,
+        };
+        assert_eq!(Request::decode(&inline.encode(5)), Err(Error::Malformed));
+        let pending = alloc::vec![Pending {
+            id: 4,
+            object: "Contratto".into(),
+            number: 9,
+            by: 1001,
+            name: "Bruno".into(),
+            base: 0,
+            reason: "fine".into(),
+        }];
         for rep in [
             Reply::Proposed { proposal: 9 },
             Reply::Proposals {
                 governed: true,
-                pending: alloc::vec![Pending {
-                    proposal: 9,
-                    by: 1001,
-                    name: "Bruno".into(),
-                    base: 0,
-                    reason: "fine".into(),
-                }],
+                pending: pending.clone(),
             },
+            Reply::Waiting(pending),
+            Reply::Review(largest_review()),
         ] {
             assert_eq!(Reply::decode(&rep.encode(6)), Ok((6, rep)));
         }
+    }
+
+    /// Every part as large as it can be.
+    fn largest_review() -> Review {
+        let key = |i: usize| alloc::format!("{i:k>64}");
+        let end = Some(End {
+            id: 1,
+            pinned: true,
+            rev: 1,
+        });
+        let link = |i| Part::Link {
+            key: key(i),
+            before: end,
+            after: end,
+        };
+        let rule = crate::schema::Rule {
+            kind: crate::schema::Kind::Text,
+            required: true,
+        };
+        Review {
+            base: 3,
+            by: 1001,
+            reason: "r".repeat(MAX_NAME),
+            restores: 2,
+            parts: (0..64)
+                .map(link)
+                .chain((0..64).map(|i| Part::Field(key(i))))
+                .collect(),
+            blind: true,
+            is_file: true,
+            name: "n".repeat(MAX_NAME),
+            collection: "c".repeat(MAX_NAME),
+            trashed: true,
+            properties: (0..semantic::MAX_PROPERTIES)
+                .map(|i| {
+                    (
+                        key(i),
+                        semantic::Value::Text("v".repeat(semantic::MAX_VALUE)),
+                    )
+                })
+                .collect(),
+            binding: Some(Reference { id: 5, revision: 1 }),
+            schema: Some((0..32).map(|i| (key(i), rule)).collect()),
+            digest: [9; 32],
+            impact: alloc::vec![Impact { id: 1, distance: 1 }; MAX_ENTRIES],
+        }
+    }
+
+    #[test]
+    fn the_largest_review_fits_one_reply() {
+        let n = Reply::Review(largest_review()).encode(1).len();
+        assert!(n <= MAX_REPLY, "{n}");
     }
 
     #[test]

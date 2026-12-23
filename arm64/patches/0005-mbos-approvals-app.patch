@@ -1,0 +1,62 @@
+diff --git a/assets/etc/apps.conf b/assets/etc/apps.conf
+index 9804155..fdfbf7e 100644
+--- a/assets/etc/apps.conf
++++ b/assets/etc/apps.conf
+@@ -25,4 +25,5 @@ Calculator, calculator, /bin/calc
+ System Monitor, cpu, /bin/monitor, process
+ Settings, settings, /bin/settings, network services
+ People, user, /bin/login people, model session
++Approvals, check, /bin/review, model session
+ Log out, lock, /bin/login, login
+diff --git a/libs/wm/src/apps.rs b/libs/wm/src/apps.rs
+index 47bf680..650c71b 100644
+--- a/libs/wm/src/apps.rs
++++ b/libs/wm/src/apps.rs
+@@ -192,7 +192,7 @@ mod tests {
+     }
+ 
+     #[test]
+-    fn the_shipped_list_grants_the_model_to_documents_editor_and_people_only() {
++    fn the_shipped_list_grants_the_model_to_the_apps_that_need_it_only() {
+         let a = parse(include_str!("../../../assets/etc/apps.conf"));
+         let with: Vec<(&str, u32)> = a
+             .grants
+@@ -205,7 +205,8 @@ mod tests {
+             [
+                 ("/bin/objects", caps::MODEL | caps::BACKUP | caps::SESSION),
+                 ("/bin/editor", caps::MODEL),
+-                ("/bin/login people", caps::MODEL | caps::SESSION)
++                ("/bin/login people", caps::MODEL | caps::SESSION),
++                ("/bin/review", caps::MODEL | caps::SESSION)
+             ]
+         );
+         assert_eq!(caps::from_name("model"), Some(caps::MODEL));
+diff --git a/Cargo.lock b/Cargo.lock
+index cf41fe2..ed7c194 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -210,6 +210,7 @@ name = "mbos-model"
+ version = "0.1.0"
+ dependencies = [
+  "vibe-crypto",
++ "vibe-text",
+ ]
+ 
+ [[package]]
+@@ -271,6 +272,16 @@ dependencies = [
+  "vibe-rt",
+ ]
+ 
++[[package]]
++name = "review"
++version = "0.1.0"
++dependencies = [
++ "mbos-client",
++ "vibe-app",
++ "vibe-rt",
++ "vibe-ui",
++]
++
+ [[package]]
+ name = "sed"
+ version = "0.1.0"

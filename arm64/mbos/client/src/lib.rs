@@ -713,6 +713,108 @@ impl Client {
         }
     }
 
+    /// Freezes everything this person may read as baseline `name` (ADR-0029); the reason is
+    /// the last [`Client::note`]'s. Returns its identity.
+    pub fn create_baseline(
+        &mut self,
+        name: &str,
+        shared: bool,
+    ) -> core::result::Result<u64, Failure> {
+        if name.len() > model::MAX_NAME {
+            return Err(Failure::Service(model::Error::Malformed));
+        }
+        match self.call(&Request::CreateBaseline {
+            name: name.into(),
+            shared,
+        })? {
+            Reply::Baseline { id } => Ok(id),
+            _ => Err(Failure::Protocol),
+        }
+    }
+
+    /// The baselines this person may see, the oldest first.
+    pub fn baselines(&mut self) -> core::result::Result<Vec<model::proto::BaselineInfo>, Failure> {
+        match self.call(&Request::Baselines)? {
+            Reply::Baselines(v) => Ok(v),
+            _ => Err(Failure::Protocol),
+        }
+    }
+
+    /// Every object of a baseline that this person may read.
+    pub fn open_baseline(
+        &mut self,
+        baseline: u64,
+    ) -> core::result::Result<Vec<model::proto::BaselineObject>, Failure> {
+        let (mut out, mut after) = (Vec::new(), 0);
+        loop {
+            match self.call(&Request::OpenBaseline { baseline, after })? {
+                Reply::BaselineObjects { objects, next } => {
+                    out.extend(objects);
+                    if next <= after {
+                        return Ok(out);
+                    }
+                    after = next;
+                }
+                _ => return Err(Failure::Protocol),
+            }
+        }
+    }
+
+    /// Object `id` inside a baseline: its revision, its name and where its links led there
+    /// (revision 0: the target is not in it). `NotFound`: `id` is not in it.
+    pub fn as_of_baseline(
+        &mut self,
+        baseline: u64,
+        id: u64,
+    ) -> core::result::Result<(u64, String, Vec<model::proto::AsOfLink>), Failure> {
+        match self.call(&Request::AsOfBaseline { baseline, id })? {
+            Reply::AsOf {
+                rev, name, links, ..
+            } => Ok((rev, name, links)),
+            _ => Err(Failure::Protocol),
+        }
+    }
+
+    /// Every difference from baseline `from` to baseline `to` (0: the present).
+    pub fn compare_baselines(
+        &mut self,
+        from: u64,
+        to: u64,
+    ) -> core::result::Result<Vec<model::baseline::Difference>, Failure> {
+        let (mut out, mut after) = (Vec::new(), 0);
+        loop {
+            match self.call(&Request::CompareBaselines { from, to, after })? {
+                Reply::Differences { items, next } => {
+                    out.extend(items);
+                    if next <= after {
+                        return Ok(out);
+                    }
+                    after = next;
+                }
+                _ => return Err(Failure::Protocol),
+            }
+        }
+    }
+
+    /// Gives each `(object, current revision)` a new revision repeating the one the baseline
+    /// froze: all of them or none.
+    pub fn restore_baseline(
+        &mut self,
+        baseline: u64,
+        objects: &[(u64, u64)],
+    ) -> core::result::Result<(), Failure> {
+        if objects.len() > model::baseline::MAX_RESTORE {
+            return Err(Failure::Service(model::Error::Malformed));
+        }
+        match self.call(&Request::RestoreBaseline {
+            baseline,
+            objects: objects.into(),
+        })? {
+            Reply::Done => Ok(()),
+            _ => Err(Failure::Protocol),
+        }
+    }
+
     pub fn who_am_i(&mut self) -> core::result::Result<(u32, String, bool), Failure> {
         match self.call(&Request::WhoAmI)? {
             Reply::Me {

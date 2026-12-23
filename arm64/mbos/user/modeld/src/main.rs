@@ -40,11 +40,13 @@ extern crate alloc;
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
+use mbos_model::baseline::{self, Side};
 use mbos_model::capability::{Grant, Operation};
 use mbos_model::journal::{self, Digest};
 use mbos_model::proto::{
-    CHUNK, Control, Entry, LoginReply, LoginRequest, MAX_ENTRIES, Reply, Request, RevInfo,
-    SessionNotice, fit, fit_history, part,
+    AsOfLink, BaselineInfo, BaselineObject, CHUNK, Control, Entry, LoginReply, LoginRequest,
+    MAX_ENTRIES, Reply, Request, RevInfo, SessionNotice, difference_size, fit, fit_history,
+    object_size, page, part,
 };
 use mbos_model::semantic::{Properties, Value};
 use mbos_model::store::{Change, Field, Record, Store};
@@ -152,6 +154,8 @@ struct Service {
     grants: BTreeMap<u32, Grants>,
     /// `(source, reason)` stamped on the records the request being handled commits.
     why: (alloc::string::String, alloc::string::String),
+    /// `(object, revision)` the request being handled committed: told to their readers.
+    changed: Vec<(u64, u64)>,
     /// No login is checked before this monotonic time (ns; ADR-0027): set from the last
     /// failure, or from the start when the journal holds a run of failures. Wall clock
     /// times are never used, so a missing or jumping clock cannot lock anyone out.
@@ -172,6 +176,7 @@ impl Service {
             stop: false,
             grants: BTreeMap::new(),
             why: ("system".into(), alloc::string::String::new()),
+            changed: Vec::new(),
             login_after: 0,
         };
         let mut bytes = Vec::new();
@@ -583,6 +588,8 @@ impl Service {
             {
                 import
             }
+            // The number says which baseline to those who may see it, and nothing to others.
+            Request::RestoreBaseline { baseline, .. } => alloc::format!("baseline:{baseline:016x}"),
             _ if s.object.is_some() => "editor".into(),
             _ => "desktop".into(),
         };
@@ -1032,7 +1039,8 @@ impl Service {
                 Ok(Reply::Properties {
                     rev,
                     properties,
-                    binding: value.binding,
+                    // Another person's type is left out like a link to it (T03).
+                    binding: value.binding.filter(|b| !self.private(s, b.id)),
                 })
             }
             Request::WriteProperties {
@@ -1345,6 +1353,113 @@ impl Service {
                     limit: MAX_JOURNAL,
                 })
             }
+            Request::CreateBaseline { name, shared } => {
+                if !self.whole_model(s) || !self.writer(s) {
+                    return Err(Error::Denied);
+                }
+                let mut id = [0; 8];
+                vibe_rt::random::fill(&mut id).map_err(|_| Error::Unavailable)?;
+                let objects = baseline::manifest(&self.store, |o| self.may(s, o, Operation::Read));
+                let (_, id) = self.commit(Record {
+                    stamp: None,
+                    principal: s.session.principal,
+                    change: Change::Baseline {
+                        id: u64::from_le_bytes(id).max(1),
+                        name,
+                        shared,
+                        objects,
+                    },
+                })?;
+                Ok(Reply::Baseline { id })
+            }
+            Request::Baselines => Ok(Reply::Baselines(self.baselines(s)?)),
+            Request::OpenBaseline { baseline, after } => {
+                let b = self.baseline(s, baseline)?;
+                let held = b
+                    .objects
+                    .range((
+                        core::ops::Bound::Excluded(after),
+                        core::ops::Bound::Unbounded,
+                    ))
+                    .filter(|(id, _)| self.may(s, **id, Operation::Read))
+                    .filter_map(|(&id, _)| {
+                        let (rev, name, collection) = baseline::frozen(&self.store, b, id)?;
+                        let o = self.store.get(id)?;
+                        Some(BaselineObject {
+                            id,
+                            rev,
+                            latest: o.revision(),
+                            trashed: o.trashed,
+                            same: o.at(rev)?.same_content(o.latest()),
+                            name: name.into(),
+                            collection: collection.into(),
+                        })
+                    });
+                let (objects, next) = page(held, |o| o.id, object_size);
+                Ok(Reply::BaselineObjects { objects, next })
+            }
+            Request::AsOfBaseline { baseline, id } => {
+                let b = self.baseline(s, baseline)?;
+                if !self.may(s, id, Operation::Read) {
+                    return Err(Error::Denied);
+                }
+                // Readable but not frozen there: said so, never answered from the present.
+                let (rev, name, _) = baseline::frozen(&self.store, b, id).ok_or(Error::NotFound)?;
+                let o = self.store.get(id).ok_or(Error::NotFound)?;
+                let links = o
+                    .at(rev)
+                    .ok_or(Error::NotFound)?
+                    .properties
+                    .iter()
+                    .filter_map(|(key, v)| match v {
+                        Value::Reference(x) if self.may(s, x.id, Operation::Read) => {
+                            Some(AsOfLink {
+                                key: key.clone(),
+                                id: x.id,
+                                rev: baseline::resolve(&self.store, b, *x),
+                                pinned: x.revision != 0,
+                                name: baseline::frozen(&self.store, b, x.id)
+                                    .map_or("", |f| f.1)
+                                    .into(),
+                            })
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                Ok(Reply::AsOf {
+                    rev,
+                    name: name.into(),
+                    first: 0,
+                    links,
+                })
+            }
+            Request::CompareBaselines { from, to, after } => {
+                let a = Side::At(self.baseline(s, from)?);
+                let b = match to {
+                    0 => Side::Now,
+                    to => Side::At(self.baseline(s, to)?),
+                };
+                let found = baseline::compare(&self.store, a, b, after, |id| {
+                    self.may(s, id, Operation::Read)
+                });
+                let (items, next) = page(found, |d| d.id, difference_size);
+                Ok(Reply::Differences { items, next })
+            }
+            Request::RestoreBaseline { baseline, objects } => {
+                if !self.whole_model(s) || !self.writer(s) {
+                    return Err(Error::Denied);
+                }
+                self.commit(Record {
+                    stamp: None,
+                    principal: s.session.principal,
+                    change: Change::RestoreBaseline {
+                        baseline,
+                        objects: objects.clone(),
+                    },
+                })?;
+                self.changed = objects.iter().map(|(id, base)| (*id, base + 1)).collect();
+                Ok(Reply::Done)
+            }
             Request::Backup { offset } => self.backup(s, offset),
             Request::RestoreBackup { .. } => Err(Error::Malformed),
             Request::List => Ok(self.listing(s, "")),
@@ -1496,6 +1611,58 @@ impl Service {
                 Ok(Reply::Committed { id, rev })
             }
         }
+    }
+
+    /// Whether `s` speaks for its person over the whole model: a live channel not limited to
+    /// one object or role. Baselines are of the whole, so nothing less sees them.
+    fn whole_model(&self, s: Who) -> bool {
+        s.object.is_none() && s.governance == 0 && self.live(s)
+    }
+
+    /// Baseline `id` as `s` may see it; unknown and hidden alike are `Denied` (ADR-0029).
+    fn baseline(&self, s: Who, id: u64) -> Result<&baseline::Baseline, Error> {
+        if !self.whole_model(s) {
+            return Err(Error::Denied);
+        }
+        baseline::find(&self.store, id, s.session.principal, |o| {
+            self.may(s, o, Operation::Read)
+        })
+        .ok_or(Error::Denied)
+    }
+
+    /// The baselines `s` may see, the oldest first, each counting only what `s` may read.
+    fn baselines(&self, s: Who) -> Result<Vec<BaselineInfo>, Error> {
+        if !self.whole_model(s) {
+            return Err(Error::Denied);
+        }
+        let mut v: Vec<BaselineInfo> = self
+            .store
+            .baselines
+            .keys()
+            .filter_map(|&id| {
+                let b = self.baseline(s, id).ok()?;
+                let accounts = &self.store.acl.accounts;
+                Some(BaselineInfo {
+                    id,
+                    name: b.name.clone(),
+                    by: b.by,
+                    maker: accounts.get(&b.by).map_or("", |a| a.name.as_str()).into(),
+                    shared: b.shared,
+                    objects: b
+                        .objects
+                        .keys()
+                        .filter(|o| self.may(s, **o, Operation::Read))
+                        .count() as u32,
+                    time: b.stamp.as_ref().map_or(0, |t| t.time),
+                    reason: b.stamp.as_ref().map_or("", |t| t.reason.as_str()).into(),
+                })
+            })
+            .collect();
+        v.sort_by_key(|b| (b.time, b.id));
+        // One reply: the newest are kept.
+        let size = |b: &BaselineInfo| 41 + b.name.len() + b.maker.len() + b.reason.len();
+        let (newest, _) = page(v.into_iter().rev(), |b| b.id, size);
+        Ok(newest.into_iter().rev().collect())
     }
 
     /// The objects `s` may read that match `query` (all for ""), the newest last.
@@ -2131,30 +2298,34 @@ fn main() {
                     .map(|c| c.draft.capacity())
                     .sum();
                 let Conn { draft, note, .. } = &mut conns[i];
-                let (seq, reply, changed) = match Request::decode(&buf) {
+                svc.changed.clear();
+                let (seq, reply) = match Request::decode(&buf) {
                     // A client never sends handles; any it does are closed with `hs`.
                     Ok((seq, req)) if hs.is_empty() => {
                         match svc.handle(who, req, draft, note, staged, principal_staged) {
-                            Ok(r @ Reply::Committed { id, rev }) => (seq, r, Some((id, rev))),
-                            Ok(r) => (seq, r, None),
-                            Err(e) => (seq, Reply::Failed(e), None),
+                            Ok(r @ Reply::Committed { id, rev }) => {
+                                svc.changed.push((id, rev));
+                                (seq, r)
+                            }
+                            Ok(r) => (seq, r),
+                            Err(e) => (seq, Reply::Failed(e)),
                         }
                     }
                     Ok((seq, _)) => {
                         *draft = Default::default();
                         *note = None;
-                        (seq, Reply::Failed(Error::Malformed), None)
+                        (seq, Reply::Failed(Error::Malformed))
                     }
                     Err(_) => {
                         *draft = Default::default();
                         *note = None;
-                        (0, Reply::Failed(Error::Malformed), None)
+                        (0, Reply::Failed(Error::Malformed))
                     }
                 };
                 if !send(&mut conns[i], reply.encode(seq), Vec::new()) {
                     closed.push(i);
                 }
-                if let Some((id, rev)) = changed {
+                for &(id, rev) in &svc.changed {
                     let notice = Reply::Changed { id, rev }.encode(0);
                     for (j, c) in conns.iter().enumerate() {
                         // Best effort: a notice that does not fit is dropped (a reply is

@@ -181,6 +181,24 @@ check("logged in" not in text, "persons-again: no login happened")
 # Mandatory governance (ADR-0028) between those persons, across a reboot.
 phase("governance")
 phase("governance-again")
+# Baselines (ADR-0029) between the same persons, across a reboot and power cuts: a baseline
+# is there whole or not at all.
+phase("baselines")
+phase("baselines-again")
+persons_img = img
+for i, cut in enumerate([2, 5]):
+    img = os.path.join(out, "baselines-cut.img")
+    shutil.copyfile(persons_img, img)
+    _, acked, killed = boot("baselines-hammer", f"baselines-cut-{i}", kill_after=cut)
+    check(killed and acked >= cut, f"baseline cut {i} after baseline {acked} was acknowledged")
+    check(xtask("disk", "--image", img, "fsck").returncode == 0, f"baseline cut {i}: volume consistent")
+    text, _, _ = boot("baselines-verify", f"baselines-verify-{i}")
+    check("MBOS MODEL BASELINES-VERIFY PASS" in text, f"baseline cut {i}: MBOS MODEL BASELINES-VERIFY PASS")
+    m = re.search(r"MBOS RECOVERED REVISION (\d+)", text)
+    rec = int(m.group(1)) if m else -1
+    check(acked <= rec <= acked + 1, f"baseline cut {i}: {rec} baselines recovered, {acked} acknowledged")
+    os.remove(img)
+img = persons_img
 
 if failures:
     print(f"MBOS MODEL ACCEPTANCE FAIL ({len(failures)})")

@@ -25,3 +25,9 @@ Esercizio
 2. Torna in Documents: vedrai una revisione in più.
 3. Seleziona la revisione 1 e ripristinala. Il testo originale torna, la tua modifica
    resta nella storia.
+
+Baseline: tutto com'era
+- In Documents premi l'orologio in alto a sinistra (Ctrl+H), scrivi un nome e premi Invio:
+  la baseline ricorda la revisione esatta di ogni documento che puoi leggere.
+- "What differs now" mostra che cosa è cambiato da allora; "Restore" riporta i documenti
+  com'erano aggiungendo una nuova revisione. Nulla viene cancellato.

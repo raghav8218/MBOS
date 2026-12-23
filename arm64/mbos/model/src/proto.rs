@@ -10,8 +10,9 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use crate::baseline::{self, Difference, End, Kind, Part};
 use crate::codec::{Reader, Writer};
-use crate::store::{Field, Stamp};
+use crate::store::{Field, Stamp, decode_pairs, encode_pairs};
 use crate::{Error, MAX_NAME};
 use crate::{
     graph::Impact,
@@ -250,6 +251,40 @@ pub enum Request {
     RefuseProposal {
         proposal: u64,
     },
+    /// Freezes everything the caller may read now, outside the trash, as a baseline named
+    /// `name` (ADR-0029); `shared`: other persons see it too, each only what they may read.
+    /// The reason comes from `Note`. Answered by `Baseline`.
+    CreateBaseline {
+        name: String,
+        shared: bool,
+    },
+    /// The baselines the caller may see. Answered by `Baselines`.
+    Baselines,
+    /// The objects of a baseline after identity `after` (0: from the first). Answered by
+    /// `BaselineObjects`.
+    OpenBaseline {
+        baseline: u64,
+        after: u64,
+    },
+    /// Object `id` inside a baseline: its revision, its name and where its links led
+    /// there. Answered by `AsOf` (`first` 0).
+    AsOfBaseline {
+        baseline: u64,
+        id: u64,
+    },
+    /// What differs from baseline `from` to baseline `to` (0: the present), for objects
+    /// after identity `after`. Answered by `Differences`.
+    CompareBaselines {
+        from: u64,
+        to: u64,
+        after: u64,
+    },
+    /// Each `(object, base)` gets a new revision repeating the one the baseline froze: all
+    /// of them or none. Answered by `Done`.
+    RestoreBaseline {
+        baseline: u64,
+        objects: Vec<(u64, u64)>,
+    },
     /// The journal's bytes from `offset` (a backup; needs the backup grant). The journal
     /// only grows, so parts read against the `total` of the first reply fit together.
     Backup {
@@ -322,6 +357,56 @@ pub fn fit_history(v: &mut Vec<RevInfo>) {
     }
     let skip = v.len() - n;
     v.drain(..skip);
+}
+
+/// A baseline as listed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BaselineInfo {
+    pub id: u64,
+    pub name: String,
+    pub by: u32,
+    /// The maker's name ("" without an account).
+    pub maker: String,
+    pub shared: bool,
+    /// How many of its objects the caller may read.
+    pub objects: u32,
+    /// When it was made (0: no clock) and why.
+    pub time: u64,
+    pub reason: String,
+}
+
+/// An object as a baseline holds it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BaselineObject {
+    pub id: u64,
+    pub rev: u64,
+    /// Its current revision (what a restore takes as its base), and whether it is in the
+    /// trash now.
+    pub latest: u64,
+    pub trashed: bool,
+    /// Its current revision holds the same as `rev`: a restore would repeat it.
+    pub same: bool,
+    pub name: String,
+    pub collection: String,
+}
+
+/// Takes items while they fit in one reply, with the key of the last one taken when more
+/// remain (what the next request continues after), else 0.
+pub fn page<T>(
+    items: impl Iterator<Item = T>,
+    key: impl Fn(&T) -> u64,
+    size: impl Fn(&T) -> usize,
+) -> (Vec<T>, u64) {
+    let (mut v, mut bytes) = (Vec::new(), 32);
+    for x in items {
+        bytes += size(&x);
+        if !v.is_empty() && (v.len() == MAX_ENTRIES || bytes > MAX_REPLY) {
+            let last = v.last().map_or(0, &key);
+            return (v, last);
+        }
+        v.push(x);
+    }
+    (v, 0)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -432,6 +517,20 @@ pub enum Reply {
     Proposals {
         governed: bool,
         pending: Vec<Pending>,
+    },
+    /// The new baseline's identity.
+    Baseline {
+        id: u64,
+    },
+    Baselines(Vec<BaselineInfo>),
+    /// `next`: ask again after this identity (0: these are the last).
+    BaselineObjects {
+        objects: Vec<BaselineObject>,
+        next: u64,
+    },
+    Differences {
+        items: Vec<Difference>,
+        next: u64,
     },
 }
 
@@ -547,6 +646,18 @@ impl Request {
             Request::Govern { id, on } => w.u8(39).u64(*id).u8(*on as u8),
             Request::Proposals { id } => w.u8(40).u64(*id),
             Request::RefuseProposal { proposal } => w.u8(41).u64(*proposal),
+            Request::CreateBaseline { name, shared } => w.u8(42).str(name).u8(*shared as u8),
+            Request::Baselines => w.u8(43),
+            Request::OpenBaseline { baseline, after } => w.u8(44).u64(*baseline).u64(*after),
+            Request::AsOfBaseline { baseline, id } => w.u8(45).u64(*baseline).u64(*id),
+            Request::CompareBaselines { from, to, after } => {
+                w.u8(46).u64(*from).u64(*to).u64(*after)
+            }
+            Request::RestoreBaseline { baseline, objects } => {
+                w.u8(47).u64(*baseline);
+                encode_pairs(objects, &mut w);
+                &mut w
+            }
             Request::Backup { offset } => w.u8(12).u64(*offset),
             Request::RestoreBackup { path, head } => w.u8(13).str(path).bytes(head),
         };
@@ -703,6 +814,28 @@ impl Request {
             },
             40 => Request::Proposals { id: r.u64()? },
             41 => Request::RefuseProposal { proposal: r.u64()? },
+            42 => Request::CreateBaseline {
+                name: r.str(MAX_NAME)?,
+                shared: flag(r.u8()?)?,
+            },
+            43 => Request::Baselines,
+            44 => Request::OpenBaseline {
+                baseline: r.u64()?,
+                after: r.u64()?,
+            },
+            45 => Request::AsOfBaseline {
+                baseline: r.u64()?,
+                id: r.u64()?,
+            },
+            46 => Request::CompareBaselines {
+                from: r.u64()?,
+                to: r.u64()?,
+                after: r.u64()?,
+            },
+            47 => Request::RestoreBaseline {
+                baseline: r.u64()?,
+                objects: decode_pairs(&mut r, baseline::MAX_RESTORE)?,
+            },
             12 => Request::Backup { offset: r.u64()? },
             13 => Request::RestoreBackup {
                 path: r.str(crate::MAX_PATH)?,
@@ -739,6 +872,92 @@ fn decode_impact(r: &mut Reader) -> Result<Vec<Impact>, Error> {
         impact.push(Impact { id, distance });
     }
     Ok(impact)
+}
+
+fn encode_end(w: &mut Writer, e: &Option<End>) {
+    match e {
+        None => w.u8(0),
+        Some(e) => w.u8(1 + e.pinned as u8).u64(e.id).u64(e.rev),
+    };
+}
+fn decode_end(r: &mut Reader) -> Result<Option<End>, Error> {
+    let pinned = match r.u8()? {
+        0 => return Ok(None),
+        k @ (1 | 2) => k == 2,
+        _ => return Err(Error::Malformed),
+    };
+    Ok(Some(End {
+        pinned,
+        id: r.u64()?,
+        rev: r.u64()?,
+    }))
+}
+
+/// Most aspects of one object that can differ: its fields on both sides (each a link and a
+/// plain value at most) and the six fixed ones.
+const MAX_PARTS: usize = 4 * semantic::MAX_PROPERTIES + 6;
+
+fn encode_parts(w: &mut Writer, parts: &[Part]) {
+    w.u32(parts.len() as u32);
+    for p in parts {
+        match p {
+            Part::Text => w.u8(1),
+            Part::File => w.u8(2),
+            Part::Type => w.u8(3),
+            Part::Definition => w.u8(4),
+            Part::Name => w.u8(5),
+            Part::Collection => w.u8(6),
+            Part::Field(key) => w.u8(7).str(key),
+            Part::Link { key, before, after } => {
+                w.u8(8).str(key);
+                encode_end(w, before);
+                encode_end(w, after);
+                &mut *w
+            }
+        };
+    }
+}
+fn decode_parts(r: &mut Reader) -> Result<Vec<Part>, Error> {
+    let n = r.u32()? as usize;
+    if n > MAX_PARTS {
+        return Err(Error::Malformed);
+    }
+    (0..n)
+        .map(|_| {
+            Ok(match r.u8()? {
+                1 => Part::Text,
+                2 => Part::File,
+                3 => Part::Type,
+                4 => Part::Definition,
+                5 => Part::Name,
+                6 => Part::Collection,
+                7 => Part::Field(r.str(MAX_KEY)?),
+                8 => Part::Link {
+                    key: r.str(MAX_KEY)?,
+                    before: decode_end(r)?,
+                    after: decode_end(r)?,
+                },
+                _ => return Err(Error::Malformed),
+            })
+        })
+        .collect()
+}
+
+const KINDS: [Kind; 4] = [Kind::Added, Kind::Removed, Kind::Changed, Kind::Follows];
+
+/// The encoded size of a difference (for [`page`]).
+pub fn difference_size(d: &Difference) -> usize {
+    let part = |p: &Part| match p {
+        Part::Field(k) => 5 + k.len(),
+        Part::Link { key, .. } => 5 + key.len() + 2 * 17,
+        _ => 1,
+    };
+    8 + 1 + 8 + 8 + 4 + d.name.len() + 4 + d.parts.iter().map(part).sum::<usize>()
+}
+
+/// The encoded size of a baseline's object (for [`page`]).
+pub fn object_size(o: &BaselineObject) -> usize {
+    8 + 8 + 8 + 1 + 4 + o.name.len() + 4 + o.collection.len()
 }
 
 impl Reply {
@@ -939,6 +1158,44 @@ impl Reply {
             Reply::Proposed { proposal } => {
                 w.u8(26).u64(*proposal);
             }
+            Reply::Baseline { id } => {
+                w.u8(28).u64(*id);
+            }
+            Reply::Baselines(v) => {
+                w.u8(29).u32(v.len() as u32);
+                for b in v {
+                    w.u64(b.id)
+                        .str(&b.name)
+                        .u32(b.by)
+                        .str(&b.maker)
+                        .u8(b.shared as u8)
+                        .u32(b.objects)
+                        .u64(b.time)
+                        .str(&b.reason);
+                }
+            }
+            Reply::BaselineObjects { objects, next } => {
+                w.u8(30).u64(*next).u32(objects.len() as u32);
+                for o in objects {
+                    w.u64(o.id)
+                        .u64(o.rev)
+                        .u64(o.latest)
+                        .u8(o.trashed as u8 | (o.same as u8) << 1)
+                        .str(&o.name)
+                        .str(&o.collection);
+                }
+            }
+            Reply::Differences { items, next } => {
+                w.u8(31).u64(*next).u32(items.len() as u32);
+                for d in items {
+                    w.u64(d.id)
+                        .u8(KINDS.iter().position(|k| *k == d.kind).unwrap_or(0) as u8)
+                        .u64(d.before)
+                        .u64(d.after)
+                        .str(&d.name);
+                    encode_parts(&mut w, &d.parts);
+                }
+            }
             Reply::Proposals { governed, pending } => {
                 w.u8(27).u8(*governed as u8).u32(pending.len() as u32);
                 for p in pending {
@@ -1097,6 +1354,61 @@ impl Reply {
                 admin: flag(r.u8()?)?,
             },
             26 => Reply::Proposed { proposal: r.u64()? },
+            28 => Reply::Baseline { id: r.u64()? },
+            29 => {
+                let n = count(&mut r)?;
+                let mut v = Vec::with_capacity(n);
+                for _ in 0..n {
+                    v.push(BaselineInfo {
+                        id: r.u64()?,
+                        name: r.str(MAX_NAME)?,
+                        by: r.u32()?,
+                        maker: r.str(crate::acl::MAX_PERSON)?,
+                        shared: flag(r.u8()?)?,
+                        objects: r.u32()?,
+                        time: r.u64()?,
+                        reason: r.str(MAX_NAME)?,
+                    });
+                }
+                Reply::Baselines(v)
+            }
+            30 => {
+                let next = r.u64()?;
+                let n = count(&mut r)?;
+                let mut objects = Vec::with_capacity(n);
+                for _ in 0..n {
+                    let (id, rev, latest, flags) = (r.u64()?, r.u64()?, r.u64()?, r.u8()?);
+                    if flags > 3 {
+                        return Err(Error::Malformed);
+                    }
+                    objects.push(BaselineObject {
+                        id,
+                        rev,
+                        latest,
+                        trashed: flags & 1 != 0,
+                        same: flags & 2 != 0,
+                        name: r.str(MAX_NAME)?,
+                        collection: r.str(MAX_NAME)?,
+                    });
+                }
+                Reply::BaselineObjects { objects, next }
+            }
+            31 => {
+                let next = r.u64()?;
+                let n = count(&mut r)?;
+                let mut items = Vec::with_capacity(n);
+                for _ in 0..n {
+                    items.push(Difference {
+                        id: r.u64()?,
+                        kind: *KINDS.get(r.u8()? as usize).ok_or(Error::Malformed)?,
+                        before: r.u64()?,
+                        after: r.u64()?,
+                        name: r.str(MAX_NAME)?,
+                        parts: decode_parts(&mut r)?,
+                    });
+                }
+                Reply::Differences { items, next }
+            }
             27 => {
                 let governed = flag(r.u8()?)?;
                 let n = count(&mut r)?;
@@ -1800,6 +2112,143 @@ mod semantic_wire_tests {
             ),
             Err(Error::Malformed)
         );
+    }
+
+    #[test]
+    fn baseline_messages_round_trip_and_reject_cuts() {
+        for req in [
+            Request::CreateBaseline {
+                name: "Prima della gara".into(),
+                shared: true,
+            },
+            Request::Baselines,
+            Request::OpenBaseline {
+                baseline: u64::MAX,
+                after: 3,
+            },
+            Request::AsOfBaseline { baseline: 9, id: 2 },
+            Request::CompareBaselines {
+                from: 9,
+                to: 0,
+                after: 256,
+            },
+            Request::RestoreBaseline {
+                baseline: 9,
+                objects: alloc::vec![(1, 4), (2, 7)],
+            },
+        ] {
+            let b = req.encode(5);
+            assert_eq!(Request::decode(&b), Ok((5, req)));
+            assert_eq!(Request::decode(&b[..b.len() - 1]), Err(Error::Malformed));
+        }
+        let many = Request::RestoreBaseline {
+            baseline: 9,
+            objects: (0..=baseline::MAX_RESTORE as u64).map(|i| (i, 1)).collect(),
+        };
+        assert_eq!(Request::decode(&many.encode(5)), Err(Error::Malformed));
+        let end = |pinned| {
+            Some(End {
+                id: 4,
+                pinned,
+                rev: 2,
+            })
+        };
+        for rep in [
+            Reply::Baseline { id: 1 << 63 },
+            Reply::Baselines(alloc::vec![BaselineInfo {
+                id: 7,
+                name: "Gara".into(),
+                by: 1000,
+                maker: "Anna".into(),
+                shared: false,
+                objects: 12,
+                time: 5,
+                reason: "firma".into(),
+            }]),
+            Reply::BaselineObjects {
+                objects: alloc::vec![BaselineObject {
+                    id: 1,
+                    rev: 2,
+                    latest: 3,
+                    trashed: true,
+                    same: true,
+                    name: "Budget".into(),
+                    collection: "Casa".into(),
+                }],
+                next: 1,
+            },
+            Reply::Differences {
+                items: alloc::vec![Difference {
+                    id: 3,
+                    kind: Kind::Follows,
+                    before: 1,
+                    after: 1,
+                    name: "Ordine".into(),
+                    parts: alloc::vec![
+                        Part::Text,
+                        Part::File,
+                        Part::Type,
+                        Part::Definition,
+                        Part::Name,
+                        Part::Collection,
+                        Part::Field("costo".into()),
+                        Part::Link {
+                            key: "budget".into(),
+                            before: end(false),
+                            after: end(true),
+                        },
+                        Part::Link {
+                            key: "fonte".into(),
+                            before: None,
+                            after: end(false),
+                        },
+                    ],
+                }],
+                next: 0,
+            },
+        ] {
+            let b = rep.encode(6);
+            assert_eq!(Reply::decode(&b), Ok((6, rep)));
+            assert_eq!(Reply::decode(&b[..b.len() - 1]), Err(Error::Malformed));
+        }
+    }
+
+    #[test]
+    fn a_page_of_the_largest_differences_fits_one_reply_and_all_pages_cover_everything() {
+        let d = |id| Difference {
+            id,
+            kind: Kind::Changed,
+            before: 1,
+            after: 2,
+            name: "n".repeat(MAX_NAME),
+            parts: (0..64)
+                .map(|i| Part::Link {
+                    key: alloc::format!("{i:0>64}"),
+                    before: Some(End {
+                        id: 1,
+                        pinned: true,
+                        rev: 1,
+                    }),
+                    after: None,
+                })
+                .collect(),
+        };
+        let (mut after, mut seen, mut pages) = (0, 0, 0);
+        loop {
+            let (items, next) = page((after + 1..=600).map(d), |d| d.id, difference_size);
+            seen += items.len();
+            pages += 1;
+            let bytes = Reply::Differences { items, next }.encode(1);
+            assert!(bytes.len() <= MAX_REPLY, "{}", bytes.len());
+            assert!(Reply::decode(&bytes).is_ok());
+            if next == 0 {
+                break;
+            }
+            after = next;
+        }
+        assert!(seen == 600 && pages > 3);
+        let few = page([5u64, 6].into_iter(), |&x| x, |_| MAX_REPLY + 1);
+        assert_eq!(few, (alloc::vec![5], 5), "always at least one, so it ends");
     }
 
     #[test]

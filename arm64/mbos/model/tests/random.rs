@@ -2,7 +2,9 @@
 //! replay rebuilds exactly the live store, a refused record changes nothing, a power cut
 //! recovers a prefix, damage is never accepted silently, "as of" equals the prefix it names,
 //! impact equals a brute-force search of the visible live graph, and search by a link never
-//! reveals an unreadable target. Run with `MBOS_RANDOM_CASES=N` for more cases.
+//! reveals an unreadable target; a baseline equals the prefix it was made at, for ever, and
+//! comparisons equal a comparison of the two prefixes and name nothing hidden. Run with `MBOS_RANDOM_CASES=N` for more cases.
+use mbos_model::baseline::{self, Side};
 use mbos_model::graph::impact;
 use mbos_model::journal::{Digest, frame, replay, replay_at};
 use mbos_model::schema::{Kind, Rule, Schema};
@@ -66,7 +68,37 @@ fn change(g: &mut Rng, s: &Store) -> Change {
     } else {
         next + g.below(3)
     };
-    match g.below(10) {
+    match g.below(12) {
+        10 => {
+            // Mostly the exact present, sometimes a manifest that lies about it.
+            let mut objects = baseline::manifest(s, |id| id % 5 != 1);
+            if g.chance(20)
+                && let Some(o) = objects.last_mut()
+            {
+                o.1 += g.below(2) * 2;
+            }
+            Change::Baseline {
+                id: if g.chance(90) { g.next() } else { 7 },
+                name: format!("{} {}", g.word(), g.below(20)),
+                shared: g.chance(50),
+                objects,
+            }
+        }
+        11 => {
+            let n = g.below(s.baselines.len() as u64 + 1) as usize;
+            let (baseline, held) = s.baselines.iter().nth(n).map_or((3, vec![1]), |(id, b)| {
+                (*id, b.objects.keys().copied().collect())
+            });
+            Change::RestoreBaseline {
+                baseline,
+                objects: held
+                    .into_iter()
+                    .filter(|_| g.chance(30))
+                    .take(3)
+                    .map(|id| (id, s.get(id).map_or(0, |o| o.revision())))
+                    .collect(),
+            }
+        }
         0 | 1 => Change::Create {
             id: if g.chance(90) { next } else { id },
             name: g.word(),
@@ -294,6 +326,75 @@ fn run(seed: u64, steps: usize, monotone: bool) {
         }
     }
 
+    // A baseline is the prefix it was made at: revisions, names, collections, and where
+    // live links led; comparing two is comparing those two prefixes.
+    let made: Vec<(u64, Store)> = (1..=n)
+        .filter_map(|k| {
+            let b = Record::decode(&journal[ends[k - 1] + mbos_model::journal::HEADER..ends[k]]);
+            match b.unwrap().change {
+                Change::Baseline { id, .. } => Some((id, prefix(k))),
+                _ => None,
+            }
+        })
+        .collect();
+    assert_eq!(made.len(), live.baselines.len(), "seed {seed}");
+    for (id, then) in &made {
+        let b = &live.baselines[id];
+        for (&o, f) in &b.objects {
+            let t = then.get(o).unwrap();
+            assert_eq!(
+                baseline::frozen(&live, b, o),
+                Some((t.revision(), t.name.as_str(), t.collection.as_str())),
+                "seed {seed}: baseline {id} object {o}"
+            );
+            for v in live.get(o).unwrap().at(f.rev).unwrap().properties.values() {
+                if let Value::Reference(r) = v {
+                    let want = if r.revision != 0 {
+                        r.revision
+                    } else if b.objects.contains_key(&r.id) {
+                        then.get(r.id).unwrap().revision()
+                    } else {
+                        0
+                    };
+                    assert_eq!(baseline::resolve(&live, b, *r), want, "seed {seed}");
+                }
+            }
+        }
+    }
+    let veil = g.next();
+    let shown = move |id: u64| (id ^ veil) % 4 != 0;
+    for pair in made.windows(2) {
+        let (a, b) = (&live.baselines[&pair[0].0], &live.baselines[&pair[1].0]);
+        let seen: BTreeMap<u64, _> = baseline::compare(&live, Side::At(a), Side::At(b), 0, shown)
+            .map(|d| (d.id, d))
+            .collect();
+        for &id in live.objects.keys() {
+            let state = |m: &(u64, Store), b: &baseline::Baseline| {
+                b.objects.contains_key(&id).then(|| {
+                    let o = m.1.get(id).unwrap();
+                    (o.revision(), o.name.clone(), o.collection.clone())
+                })
+            };
+            let (x, y) = (state(&pair[0], a), state(&pair[1], b));
+            let own = x != y;
+            match seen.get(&id) {
+                Some(d) => {
+                    assert!(shown(id), "seed {seed}: comparison names hidden {id}");
+                    assert_eq!(own, d.kind != baseline::Kind::Follows, "seed {seed} {d:?}");
+                    for p in &d.parts {
+                        if let baseline::Part::Link { before, after, .. } = p {
+                            assert!(before.iter().chain(after).all(|e| shown(e.id)));
+                        }
+                    }
+                }
+                None => assert!(
+                    !own || !shown(id),
+                    "seed {seed}: change of {id} not reported"
+                ),
+            }
+        }
+    }
+
     // Impact and search never reveal what the reader cannot read.
     let hidden = g.next();
     let readable = move |id: u64| (id ^ hidden) % 3 != 0;
@@ -381,7 +482,7 @@ fn decoders_never_panic_and_round_trip_what_they_accept() {
             (0..g.below(64)).map(|_| g.next() as u8).collect()
         };
         if b.len() > 4 && g.chance(70) {
-            b[4] = g.below(40) as u8;
+            b[4] = g.below(64) as u8;
         } // reach every request kind
         tried += 1;
         if let Ok(rec) = Record::decode(&b) {

@@ -18,12 +18,15 @@
 //! * `persons` (a fresh disk): accounts, private documents, shares, hidden links, the
 //!   administrator's limits, login refusals and delay (ADR-0027).
 //! * `persons-again` (after a reboot on that disk): the same accounts, shares and delay.
+//! * `baselines`…: named baselines (ADR-0029), see [`baselines`].
 //! * `worker` (internal): one concurrent writer, the client channel as its only handle.
 
 #![no_std]
 #![no_main]
 
 extern crate alloc;
+
+mod baselines;
 
 use alloc::format;
 use alloc::string::String;
@@ -2569,6 +2572,10 @@ fn main() -> i32 {
         "persons-again" => persons_again(&mut t, &ctl),
         "governance" => persons_governance(&mut t, &ctl),
         "governance-again" => persons_governance_again(&mut t, &ctl),
+        "baselines" => baselines::baselines(&mut t, &ctl),
+        "baselines-again" => baselines::baselines_again(&mut t, &ctl),
+        "baselines-hammer" => baselines::hammer(&ctl),
+        "baselines-verify" => baselines::verify(&mut t, &ctl),
         _ => t.check(false, "unknown phase"),
     }
     if t.failed == 0 {

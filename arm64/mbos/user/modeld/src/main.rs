@@ -151,6 +151,9 @@ struct Service {
     /// failure, or from the start when the journal holds a run of failures. Wall clock
     /// times are never used, so a missing or jumping clock cannot lock anyone out.
     login_after: u64,
+    /// Random at every start: what turns the journal's head and a candidate into tokens
+    /// that say nothing (`token`).
+    secret: [u8; 32],
 }
 
 impl Service {
@@ -168,7 +171,12 @@ impl Service {
             changed: Vec::new(),
             told: Operation::Read,
             login_after: 0,
+            secret: [0; 32],
         };
+        if vibe_rt::random::fill(&mut s.secret).is_err() {
+            println!("modeld: no randomness for review tokens; refusing requests");
+            return s;
+        }
         let mut bytes = Vec::new();
         if let Err(e) = s.file.read_to_end(&mut bytes) {
             println!(
@@ -524,7 +532,7 @@ impl Service {
             return Err(Error::Conflict);
         }
         let (bytes, head) = journal::frame(&self.head, &rec);
-        if !journal_room(self.end, bytes.len()) {
+        if !journal_room(self.end + rec.leaves_free(), bytes.len()) {
             println!("modeld: the journal is full ({} bytes); refused", self.end);
             return Err(Error::Exhausted);
         }
@@ -669,19 +677,14 @@ impl Service {
                     Staged::Text => Some(Content::Text(whole(parts, "")?)),
                     Staged::File => Some(Content::Bytes(parts)),
                 };
+                let hidden = draft.properties.as_ref();
+                let hidden = hidden.map(|p| self.hidden_links(s, id, p));
                 let change = Change::ProposeObject {
                     id,
                     base,
                     candidate: Candidate::Edit(draft),
                     reason: self.why.1.clone(),
-                };
-                // Recorded as it is: it replaces the person's pending edit, never joins it.
-                let hidden = match &change {
-                    Change::ProposeObject {
-                        candidate: Candidate::Edit(d),
-                        ..
-                    } => d.properties.as_ref().map(|p| self.hidden_links(s, id, p)),
-                    _ => None,
+                    joins: false,
                 };
                 let change = self.checked(s, id, change, hidden.unwrap_or_default())?;
                 return self.record(s, change);
@@ -791,6 +794,8 @@ impl Service {
                 base,
                 candidate,
                 reason: self.why.1.clone(),
+                // The approver decides once, on everything the person changed.
+                joins: true,
             },
             None => change,
         }
@@ -798,28 +803,7 @@ impl Service {
 
     /// Commits a change of object `id` by `s`, already allowed, or proposes it.
     fn change(&mut self, s: Who, id: u64, change: Change) -> Result<Reply, Error> {
-        let mut change = self.proposed(id, change);
-        // Another edit made on the same revision joins the one still waiting: the approver
-        // decides once, on everything the person changed.
-        if let Change::ProposeObject {
-            id,
-            base,
-            candidate,
-            reason,
-        } = &mut change
-            && let Candidate::Edit(later) = candidate
-            && let Some(p) = self.store.governance.edit_of(*id, s.session.principal)
-            && p.base == *base
-            && let Candidate::Edit(earlier) = &p.candidate
-            && let Some(o) = self.store.get(*id)
-        {
-            *later = earlier
-                .clone()
-                .then(core::mem::take(later), &o.latest().properties);
-            if reason.is_empty() {
-                reason.clone_from(&p.reason);
-            }
-        }
+        let change = self.proposed(id, change);
         self.record(s, change)
     }
 
@@ -945,6 +929,7 @@ impl Service {
                         base: 0,
                         candidate: Candidate::End,
                         reason: self.why.1.clone(),
+                        joins: false,
                     }
                 };
                 self.record(s, change)
@@ -1120,7 +1105,7 @@ impl Service {
                     return Err(Error::Exhausted);
                 }
                 Ok(Reply::Preview {
-                    head: self.head,
+                    head: self.token(&[]),
                     impact: review.impact,
                 })
             }
@@ -1411,6 +1396,7 @@ impl Service {
                         base,
                         candidate: Candidate::Restore { rev, baseline },
                         reason: self.why.1.clone(),
+                        joins: true,
                     };
                     return self.record(s, change);
                 }
@@ -1870,10 +1856,10 @@ impl Service {
         if made.collection != o.collection {
             parts.push(baseline::Part::Collection);
         }
-        let impact = if p.candidate == Candidate::End {
-            Vec::new()
+        let (impact, all) = if p.candidate == Candidate::End {
+            (Vec::new(), true)
         } else {
-            mbos_model::graph::impact(&self.store, id, readable)?
+            mbos_model::graph::nearest_impact(&self.store, id, readable)?
         };
         let shown = |v: &Value| !matches!(v, Value::Reference(x) if !readable(x.id));
         Ok(Reply::Review(Review {
@@ -1884,6 +1870,7 @@ impl Service {
             parts,
             blind: self.blind(s, id, &p.candidate)?,
             is_file: r.data.is_some(),
+            was: (o.name.clone(), o.collection.clone(), o.trashed),
             name: made.name.clone(),
             collection: made.collection.clone(),
             trashed: made.trashed,
@@ -1897,6 +1884,7 @@ impl Service {
             schema: r.schema.clone(),
             digest: self.digest(s, proposal, p),
             impact,
+            more: !all,
         }))
     }
 
@@ -1916,10 +1904,17 @@ impl Service {
                 base: p.base,
                 candidate: p.candidate.clone(),
                 reason: p.reason.clone(),
+                joins: false,
             },
         };
         bytes.extend(candidate.encode());
-        journal::digest(&self.head, &bytes)
+        self.token(&bytes)
+    }
+
+    /// `bytes` at this point of the journal, as a client may hold it. Keyed: a plain digest
+    /// would let its holder try guesses at the records and hidden links it covers.
+    fn token(&self, bytes: &[u8]) -> Digest {
+        journal::token(&self.secret, &self.head, bytes)
     }
 
     fn control(&mut self, c: Control, handles: &mut Vec<Handle>, conns: &mut Vec<Conn>) {
@@ -2071,13 +2066,19 @@ fn send(c: &mut Conn, bytes: Vec<u8>, mut hs: Vec<Handle>) -> bool {
     }
 }
 
+/// Places kept for login channels.
+const LOGINS: usize = 2;
+
 /// Whether one more channel of `principal` may be served.
 fn room(conns: &[Conn], principal: u32) -> Result<(), Error> {
     let mine = conns
         .iter()
         .filter(|c| c.who.session.principal == principal)
         .count();
-    if conns.len() >= MAX_CLIENTS || mine >= MAX_PER_PRINCIPAL {
+    // The last places are for login channels (principal 0): whatever apps are open, someone
+    // can log in.
+    let free = if principal == 0 { 0 } else { LOGINS };
+    if conns.len() >= MAX_CLIENTS - free || mine >= MAX_PER_PRINCIPAL {
         return Err(Error::Exhausted);
     }
     Ok(())

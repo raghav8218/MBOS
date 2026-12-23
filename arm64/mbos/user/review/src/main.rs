@@ -179,14 +179,16 @@ impl Approvals {
         ui.set_text(self.status, s);
     }
 
-    fn name_of(&self, id: u64) -> String {
+    fn name_of(&self, id: u64) -> Option<String> {
         self.names
             .iter()
             .find(|e| e.id == id)
-            .map_or_else(|| format!("object {id}"), |e| e.name.clone())
+            .map(|e| e.name.clone())
     }
 
-    /// Reads what waits and shows the same proposal again, or the first.
+    /// Reads what waits and shows the same proposal again. When it is not there any more
+    /// (decided, or replaced by the proposer) nothing is chosen for the person: a second
+    /// click or key would decide on something they have not read.
     fn reload(&mut self, ui: &mut Ui<Msg>) {
         let Some(c) = self.client.as_mut() else {
             return self.show(ui, None);
@@ -199,16 +201,8 @@ impl Approvals {
             Err(f) => return self.say(ui, &describe(f)),
         };
         println!("review: {} waiting", self.waiting.len());
-        let same = |p: &Pending| {
-            self.shown
-                .as_ref()
-                .is_some_and(|(s, _)| (s.id, s.number) == (p.id, p.number))
-        };
-        let at = self
-            .waiting
-            .iter()
-            .position(same)
-            .or((!self.waiting.is_empty()).then_some(0));
+        let shown = self.shown.as_ref().map(|(p, _)| (p.id, p.number));
+        let at = review::still_waiting(&self.waiting, shown);
         let rows: Vec<String> = self
             .waiting
             .iter()
@@ -218,7 +212,7 @@ impl Approvals {
                 } else {
                     p.name.as_str()
                 };
-                format!("{} \u{b7} {who}", p.object)
+                format!("{} \u{b7} {who}", review::visible(&p.object))
             })
             .collect();
         let n = rows.len();
@@ -234,17 +228,21 @@ impl Approvals {
     fn show(&mut self, ui: &mut Ui<Msg>, at: Option<usize>) {
         self.shown = None;
         let Some(p) = at.and_then(|i| self.waiting.get(i)).cloned() else {
-            ui.set_text(self.title, "Nothing is waiting");
-            ui.set_text(
-                self.meta,
-                "Changes of documents that require approval appear here.",
-            );
+            let (title, meta) = match self.waiting.len() {
+                0 => (
+                    "Nothing is waiting",
+                    "Changes of documents that require approval appear here.",
+                ),
+                _ => ("Choose a proposal", "Pick one from the list to read it."),
+            };
+            ui.set_text(self.title, title);
+            ui.set_text(self.meta, meta);
             ui.set_text(self.text, "");
             ui.set_enabled(self.approve, false);
             ui.set_enabled(self.refuse, false);
             return;
         };
-        ui.set_text(self.title, &p.object);
+        ui.set_text(self.title, &review::visible(&p.object));
         let mine = p.by == self.me;
         let mut meta = format!(
             "Proposal {} by {}",
@@ -291,7 +289,6 @@ impl Approvals {
 
     /// The review of `p` and everything it changes, in words.
     fn whole(&mut self, p: &Pending) -> Result<(Review, String), Failure> {
-        let entry = self.names.iter().find(|e| e.id == p.id).cloned();
         let c = self.client.as_mut().ok_or(Failure::Protocol)?;
         let r = c.review(p.id, p.number)?;
         let (mut now, mut content) = (review::Before::default(), Vec::new());
@@ -308,12 +305,6 @@ impl Approvals {
                     Some((_, b)) => b,
                     None => c.read(p.id, r.base)?.text.into_bytes(),
                 },
-                ..entry.map_or_else(Default::default, |e| review::Before {
-                    name: e.name,
-                    collection: e.collection,
-                    trashed: e.trashed,
-                    ..Default::default()
-                })
             };
             content = c.proposed_content(p.id, p.number)?;
         }

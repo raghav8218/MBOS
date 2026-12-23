@@ -540,6 +540,7 @@ fn an_approved_proposal_does_exactly_what_the_direct_change_would() {
                     base,
                     candidate,
                     reason: String::new(),
+                    joins: seed % 2 == 0,
                 },
             ));
             assert_eq!(

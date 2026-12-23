@@ -451,6 +451,7 @@ pub enum Reply {
         binding: Option<Reference>,
     },
     Impact(Vec<Impact>),
+    /// `head` changes with every commit and tells nothing else.
     Preview {
         head: [u8; 32],
         impact: Vec<Impact>,
@@ -557,7 +558,7 @@ pub enum Reply {
 }
 
 /// A pending proposal as listed.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Pending {
     pub id: u64,
     /// Its object's name now.
@@ -587,6 +588,8 @@ pub struct Review {
     pub blind: bool,
     /// The content it would have is a file, not text.
     pub is_file: bool,
+    /// Its name, collection and trash state now.
+    pub was: (String, String, bool),
     /// The object as it would be.
     pub name: String,
     pub collection: String,
@@ -596,8 +599,10 @@ pub struct Review {
     pub schema: Option<crate::schema::Schema>,
     /// What an approval must carry.
     pub digest: [u8; 32],
-    /// What follows the object through live links, as the reviewer may see it.
+    /// What follows the object through live links, as the reviewer may see it: the nearest,
+    /// when there are `more` than a review lists.
     pub impact: Vec<Impact>,
+    pub more: bool,
 }
 
 fn flag(b: u8) -> Result<bool, Error> {
@@ -1126,7 +1131,13 @@ impl Reply {
                     .u32(v.by)
                     .str(&v.reason)
                     .u64(v.restores)
-                    .u8(v.blind as u8 | (v.trashed as u8) << 1 | (v.is_file as u8) << 2)
+                    .u8(v.blind as u8
+                        | (v.trashed as u8) << 1
+                        | (v.is_file as u8) << 2
+                        | (v.was.2 as u8) << 3
+                        | (v.more as u8) << 4)
+                    .str(&v.was.0)
+                    .str(&v.was.1)
                     .str(&v.name)
                     .str(&v.collection)
                     .bytes(&v.digest);
@@ -1546,7 +1557,7 @@ impl Reply {
             32 => {
                 let (base, by, reason) = (r.u64()?, r.u32()?, r.str(MAX_NAME)?);
                 let (restores, flags) = (r.u64()?, r.u8()?);
-                if flags > 7 {
+                if flags > 31 {
                     return Err(Error::Malformed);
                 }
                 Reply::Review(Review {
@@ -1557,6 +1568,8 @@ impl Reply {
                     blind: flags & 1 != 0,
                     trashed: flags & 2 != 0,
                     is_file: flags & 4 != 0,
+                    more: flags & 16 != 0,
+                    was: (r.str(MAX_NAME)?, r.str(MAX_NAME)?, flags & 8 != 0),
                     name: r.str(MAX_NAME)?,
                     collection: r.str(MAX_NAME)?,
                     digest: r.bytes(32)?.try_into().map_err(|_| Error::Malformed)?,
@@ -2455,6 +2468,8 @@ mod semantic_wire_tests {
                 .collect(),
             blind: true,
             is_file: true,
+            more: true,
+            was: ("w".repeat(MAX_NAME), "k".repeat(MAX_NAME), true),
             name: "n".repeat(MAX_NAME),
             collection: "c".repeat(MAX_NAME),
             trashed: true,

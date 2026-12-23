@@ -108,7 +108,8 @@ pub fn validate(
         return Err(Error::Denied);
     }
     // Check reference visibility before structural validation can disclose
-    // existence. For text edits and restores, the inherited state is checked too.
+    // existence. A restore repeats links of an old revision: those are checked; what an
+    // edit leaves as it is, is not, so that no answer tells that something hidden is there.
     let mut properties = None;
     let mut binding = None;
     match &rec.change {
@@ -128,27 +129,17 @@ pub fn validate(
             candidate: Candidate::Edit(d),
             ..
         } => {
-            let now = store.get(id).map(|o| o.latest());
-            properties = d.properties.as_ref().or(now.map(|r| &r.properties));
-            binding = d.binding.or(now.and_then(|r| r.binding));
+            // Only what the draft names: refusing for a link it keeps would tell that one
+            // the proposer cannot see is there. New fields are checked against the type.
+            properties = d.properties.as_ref();
+            binding = d.binding.or(properties
+                .and_then(|_| store.get(id))
+                .and_then(|o| o.latest().binding));
         }
-        Change::Bytes { base, .. } if *base != 0 => {
-            if let Some(o) = store.get(id) {
-                properties = Some(&o.latest().properties);
-                binding = o.latest().binding;
-            }
-        }
-        Change::Revise { restored_from, .. } => {
-            if let Some(o) = store.get(id) {
-                let rev = if *restored_from == 0 {
-                    Some(o.latest())
-                } else {
-                    o.at(*restored_from)
-                };
-                if let Some(rev) = rev {
-                    properties = Some(&rev.properties);
-                    binding = rev.binding;
-                }
+        Change::Revise { restored_from, .. } if *restored_from != 0 => {
+            if let Some(rev) = store.get(id).and_then(|o| o.at(*restored_from)) {
+                properties = Some(&rev.properties);
+                binding = rev.binding;
             }
         }
         _ => {}
@@ -302,5 +293,49 @@ mod tests {
         );
         store.apply(rec).unwrap();
         assert_eq!(store.get(1).unwrap().revision(), 2);
+    }
+
+    /// Object 2 holds a link to 1, which the person cannot see: an edit that leaves it
+    /// alone is answered as if it were not there (finding A6 of the ADR-0030 review).
+    #[test]
+    fn an_edit_is_not_refused_for_a_hidden_link_it_keeps() {
+        let mut store = Store::default();
+        for id in 1..=2 {
+            let (name, text) = ("Note".into(), "old".into());
+            let change = Change::Create { id, name, text };
+            store.apply(rec(change)).unwrap();
+        }
+        let link = Value::Reference(Reference { id: 1, revision: 0 });
+        store
+            .apply(rec(Change::Properties {
+                id: 2,
+                base: 1,
+                properties: Properties::from([("ref".into(), link)]),
+            }))
+            .unwrap();
+        let text = rec(Change::Revise {
+            id: 2,
+            base: 2,
+            text: "new".into(),
+            restored_from: 0,
+        });
+        let ask = |r: &Record| validate(&store, 1, 7, r, |id| id != 1, |id| id != 1);
+        assert_eq!(ask(&text), Ok(()));
+        // Going back to a revision that holds it is naming it.
+        let again = rec(Change::Revise {
+            id: 2,
+            base: 2,
+            text: "".into(),
+            restored_from: 2,
+        });
+        assert_eq!(ask(&again), Err(Error::Denied));
+    }
+
+    fn rec(change: Change) -> Record {
+        Record {
+            stamp: None,
+            principal: 7,
+            change,
+        }
     }
 }

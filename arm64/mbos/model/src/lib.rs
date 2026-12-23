@@ -39,6 +39,10 @@ pub const MAX_TEXT: usize = 1024 * 1024;
 /// this bounds the service's memory too; a commit past it is refused (`Exhausted`).
 pub const MAX_JOURNAL: u64 = 64 * 1024 * 1024;
 
+/// The end of the journal, and as much of the memory budget, kept for what lets persons in
+/// and out and the owner act: nobody's documents can lock everyone out (ADR-0030).
+pub const RESERVED: u64 = 1024 * 1024;
+
 /// Whether a frame of `frame` bytes appended at `end` keeps the journal within
 /// [`MAX_JOURNAL`].
 pub fn journal_room(end: u64, frame: usize) -> bool {

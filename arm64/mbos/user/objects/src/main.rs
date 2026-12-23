@@ -347,7 +347,7 @@ fn describe(f: Failure) -> String {
     match f {
         Failure::Service(ModelError::Denied) => "Not allowed for this app".into(),
         Failure::Service(ModelError::Conflict) => {
-            "Changed meanwhile by another app; try again".into()
+            "Changed meanwhile, or your proposal waiting in Approvals must be withdrawn first; then try again".into()
         }
         Failure::Service(ModelError::Malformed) => "Not accepted (check the name)".into(),
         Failure::Service(ModelError::Unavailable) => "The document store is unavailable".into(),

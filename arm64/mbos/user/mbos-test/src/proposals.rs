@@ -114,6 +114,7 @@ fn parts(t: &mut T, a: &mut Client, b: &mut Client, id: u64) {
                 Part::Name,
                 Part::Collection,
             ]
+            && r.was == ("Capitolato".into(), "".into(), false)
             && r.name == "Capitolato 2"
             && r.collection == "Gare"
             && r.binding == Some(binding)
@@ -294,6 +295,22 @@ fn hidden(t: &mut T, a: &mut Client, b: &mut Client, id: u64) {
             .is_ok_and(|(_, p, _)| p.contains_key("privato") && p.contains_key("costo")),
         "an edit keeps the link its proposer cannot see",
     );
+    // Nothing he may ask tells him that it is there.
+    let free = a.create("Lettera libera", "testo").ok().and_then(|(f, _)| {
+        a.write_properties(f, 1, link("privato", secret)).ok()?;
+        a.share(f, BRUNO, true).ok()?;
+        Some(f)
+    });
+    let previewed = free.is_some_and(|f| b.preview_text(f, 2, "x").is_ok());
+    let named = |n: &str| Draft {
+        name: Some(n.into()),
+        ..Draft::default()
+    };
+    let n = number(b.propose(d, 3, named("Lettera 2")));
+    t.check(
+        n.is_some_and(|n| b.refuse(d, n).is_ok()) && previewed,
+        "a proposal or preview that leaves the hidden link alone is not refused for it",
+    );
     // The other way: Anna removes it. Bruno would approve something he cannot see.
     let n = number(a.write_properties(d, 3, int("costo", 3)));
     let r = n.and_then(|n| Some((n, b.review(d, n).ok()?)));
@@ -366,6 +383,14 @@ fn restores(t: &mut T, a: &mut Client, b: &mut Client, id: u64) {
         return t.check(false, "Bruno makes a baseline");
     };
     let n = number(b.write(id, 7, "dopo la firma"));
+    t.check(
+        b.call(&Request::Restore {
+            id,
+            base: 7,
+            rev: 2,
+        }) == Err(Failure::Service(E::Conflict)),
+        "a restore does not take the place of an edit that waits",
+    );
     let r = n.and_then(|n| Some((n, a.review(id, n).ok()?)));
     let moved = r.is_some_and(|(n, r)| a.approve(id, n, r.digest).is_ok());
     let n = number(b.restore_baseline(base, &[(id, 8)]));

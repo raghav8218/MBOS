@@ -207,6 +207,10 @@ pub enum Change {
         base: u64,
         candidate: Candidate,
         reason: String,
+        /// An edit is added to the same person's pending one made on the same revision
+        /// ([`Draft::then`]), instead of taking its place; only what it adds is recorded.
+        /// A restore and an edit do not mix: `Conflict` until the first is withdrawn.
+        joins: bool,
     },
     /// Each `(object, base)` gets a new revision repeating the one `baseline` froze (and
     /// leaves the trash): all of them, or none.
@@ -373,6 +377,17 @@ pub(crate) fn decode_pairs(r: &mut Reader, max: usize) -> Result<Vec<(u64, u64)>
 }
 
 impl Record {
+    /// How much of the journal and of the memory budget this record must leave free
+    /// ([`crate::RESERVED`]): nothing for sessions and administration, which use it.
+    pub fn leaves_free(&self) -> u64 {
+        let kept = self.principal == SYSTEM
+            || matches!(
+                self.change,
+                Change::Disable { .. } | Change::Password { .. } | Change::Unshare { .. }
+            );
+        if kept { 0 } else { crate::RESERVED }
+    }
+
     pub fn encode(&self) -> Vec<u8> {
         let mut w = Writer::default();
         w.u32(self.principal);
@@ -510,8 +525,13 @@ impl Record {
                 base,
                 candidate,
                 reason,
+                joins,
             } => {
-                w.u8(PROPOSE_OBJECT).u64(*id).u64(*base).str(reason);
+                w.u8(PROPOSE_OBJECT)
+                    .u64(*id)
+                    .u64(*base)
+                    .str(reason)
+                    .u8(*joins as u8);
                 candidate.encode(&mut w);
                 &mut w
             }
@@ -647,6 +667,7 @@ impl Record {
                 id: r.u64()?,
                 base: r.u64()?,
                 reason: r.str(MAX_NAME)?,
+                joins: flag(r.u8()?)?,
                 candidate: Candidate::decode(&mut r)?,
             },
             RESTORE_BASELINE => Change::RestoreBaseline {
@@ -1060,7 +1081,7 @@ impl Store {
         if self
             .projected_bytes
             .checked_add(cost)
-            .is_none_or(|n| n > MAX_PROJECTED_BYTES)
+            .is_none_or(|n| n > MAX_PROJECTED_BYTES - rec.leaves_free() as usize)
         {
             return Err(Error::Exhausted);
         }
@@ -1370,13 +1391,17 @@ impl Store {
                 base,
                 candidate,
                 reason,
+                joins,
             } => {
                 if (*base == 0) != (*candidate == Candidate::End) {
                     return Err(Error::Malformed);
                 }
                 let edits = *candidate != Candidate::End;
                 self.check_proposal(by, *id, *base, reason, edits)?;
-                self.check_candidate(*id, candidate)?;
+                match self.joined(by, *id, *base, candidate, *joins)? {
+                    Some((all, _)) => self.check_candidate(*id, &all)?,
+                    None => self.check_candidate(*id, candidate)?,
+                }
                 // A baseline is named only by who may see that it holds this revision.
                 if let Candidate::Restore { rev, baseline } = candidate
                     && *baseline != 0
@@ -1410,6 +1435,32 @@ impl Store {
             _ => unreachable!("only governance records"),
         }
         Ok(())
+    }
+
+    /// `candidate` added to the pending edit it joins, with that one's reason; `None` when
+    /// it stands alone.
+    fn joined(
+        &self,
+        by: u32,
+        id: u64,
+        base: u64,
+        candidate: &Candidate,
+        joins: bool,
+    ) -> Result<Option<(Candidate, String)>, Error> {
+        let waiting = self.governance.edit_of(id, by);
+        let Some(p) = waiting.filter(|p| joins && base != 0 && p.base == base) else {
+            return Ok(None);
+        };
+        match (&p.candidate, candidate) {
+            (_, Candidate::Edit(later)) if *later == Draft::default() => Err(Error::Malformed),
+            (Candidate::Edit(earlier), Candidate::Edit(later)) => {
+                let now = &self.get(id).ok_or(Error::NotFound)?.latest().properties;
+                let all = earlier.clone().then(later.clone(), now);
+                Ok(Some((Candidate::Edit(all), p.reason.clone())))
+            }
+            (Candidate::Restore { .. }, Candidate::Restore { .. }) => Ok(None),
+            _ => Err(Error::Conflict),
+        }
     }
 
     /// Who may propose on `id`, on which revision, and how many (`replaces`: this proposal
@@ -1811,9 +1862,16 @@ impl Store {
             Change::ProposeObject {
                 id,
                 base,
-                candidate,
-                reason,
+                mut candidate,
+                mut reason,
+                joins,
             } => {
+                if let Some((all, why)) = self.joined(principal, id, base, &candidate, joins)? {
+                    candidate = all;
+                    if reason.is_empty() {
+                        reason = why;
+                    }
+                }
                 let g = &mut self.governance;
                 if candidate != Candidate::End {
                     g.drop_on(id, |p| p.by != principal || p.candidate == Candidate::End);
@@ -2033,6 +2091,34 @@ mod tests {
             !o.matches("caffè", all),
             "only the current revision is searched"
         );
+    }
+
+    #[test]
+    fn documents_leave_room_for_sessions_and_administration() {
+        let rec = |principal, change| Record {
+            stamp: None,
+            principal,
+            change,
+        };
+        let create = rec(
+            7,
+            Change::Create {
+                id: 1,
+                name: "n".into(),
+                text: "".into(),
+            },
+        );
+        let login = rec(SYSTEM, Change::Login { principal: 1000 });
+        let disable = rec(1000, Change::Disable { principal: 1001 });
+        assert_eq!(create.leaves_free(), crate::RESERVED);
+        assert_eq!((login.leaves_free(), disable.leaves_free()), (0, 0));
+        let mut s = Store {
+            projected_bytes: MAX_PROJECTED_BYTES - crate::RESERVED as usize,
+            ..Store::default()
+        };
+        assert_eq!(s.apply(create.clone()), Err(Error::Exhausted));
+        s.projected_bytes -= 64 * 1024;
+        assert!(s.apply(create).is_ok());
     }
 
     #[test]

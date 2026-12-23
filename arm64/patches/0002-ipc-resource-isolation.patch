@@ -137,7 +137,7 @@ index 01e2c10..f7fe543 100644
 -        if was_full && !self.peer_closed() {
 +        if !self.peer_closed()
 +            && q.len() < limits::CHANNEL_QUEUE_MAX
-+            && self.peer().queued_bytes.has_endpoint_room(MSG_MIN_CHARGE)
++            && me.queued_bytes.has_endpoint_room(MSG_MIN_CHARGE)
 +        {
              self.peer().signals.update(0, signals::WRITABLE);
          }
@@ -146,7 +146,7 @@ diff --git a/kernel/src/object/tests.rs b/kernel/src/object/tests.rs
 index b108922..9428f2f 100644
 --- a/kernel/src/object/tests.rs
 +++ b/kernel/src/object/tests.rs
-@@ -126,6 +126,66 @@ ktest!(
+@@ -126,6 +126,77 @@ ktest!(
      }
  );
  
@@ -172,6 +172,17 @@ index b108922..9428f2f 100644
 +        sender.write(Message::new(payload, Vec::new(), None).unwrap())
 +            .map_err(|e| e.0).unwrap();
 +        drop(receiver);
++
++        // The two directions are apart: a full queue the other way does not keep a drained
++        // one from being writable again (a lost wake-up otherwise).
++        let (a, b) = Channel::create();
++        let whole = || Message::new(vec![0u8; limits::MSG_BYTES_MAX], Vec::new(), None).unwrap();
++        while a.write(whole()).is_ok() {}
++        while b.write(whole()).is_ok() {}
++        assert_eq!(b.signals().unwrap().get() & signals::WRITABLE, 0);
++        while a.read_if(|_, _| Ok(())).is_ok() {}
++        assert_ne!(b.signals().unwrap().get() & signals::WRITABLE, 0);
++        assert_eq!(a.signals().unwrap().get() & signals::WRITABLE, 0);
 +
 +        // Transferred handles count against the same endpoint budget.
 +        let (a, b) = Channel::create();

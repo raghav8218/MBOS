@@ -514,8 +514,12 @@ fn governed(s: &mut Session, r: &mut Report, out: &Path) -> Result<(), String> {
     s.rewind(mark);
     launch(s, "appr")?;
     wait(s, r, "review: 1 waiting");
-    wait(s, r, "review: proposal 3 of object 11 by Bruno: 3 parts");
     new_window(s, "Approvals", &[])?;
+    // Nothing is chosen for the person: the key that approves does nothing yet.
+    s.chord(&["ctrl", "ret"])?;
+    s.chord(&["down"])?;
+    wait(s, r, "review: proposal 3 of object 11 by Bruno: 3 parts");
+    sleep(500);
     evidence(s, r, "mbos-34-review", out)?;
     s.chord(&["ctrl", "ret"])?;
     wait(s, r, "review: proposal 3 of object 11 approved");

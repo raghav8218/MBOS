@@ -4,13 +4,13 @@
 //! text, those it marks `-` and ` ` exactly the old one; only runs of unchanged lines are
 //! folded, and each fold says how many. [`fields`] says each differing field, link, type
 //! and attribute with both values. Characters that could make a text read other than it is
-//! (controls, direction overrides, zero-width) are written out ([`visible`]).
+//! (controls, direction overrides, zero-width, blanks that are not the space) are written out ([`visible`]).
 use alloc::{format, string::String, vec::Vec};
 
 use vibe_text::diff::{Change, diff_lines};
 
 use crate::baseline::Part;
-use crate::proto::Review;
+use crate::proto::{Pending, Review};
 use crate::schema::Schema;
 use crate::semantic::{Properties, Reference, Value};
 use vibe_crypto::hash::{Hash, Sha256};
@@ -57,9 +57,11 @@ pub fn visible(s: &str) -> String {
     for c in s.chars() {
         let hidden = (c.is_control() && c != '\t')
             || matches!(c,
-                '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
-                | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}'
-                | '\u{fff9}'..='\u{fffb}' | '\u{e0000}'..='\u{e007f}');
+                '\u{a0}' | '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}' | '\u{1160}' | '\u{1680}'
+                | '\u{17b4}' | '\u{17b5}' | '\u{180b}'..='\u{180f}' | '\u{2000}'..='\u{200f}'
+                | '\u{2028}'..='\u{202f}' | '\u{205f}'..='\u{206f}' | '\u{2800}' | '\u{3000}'
+                | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+                | '\u{fff9}'..='\u{fffb}' | '\u{e0000}'..='\u{e0fff}');
         if hidden {
             out.push_str(&format!("<U+{:04X}>", c as u32));
         } else {
@@ -112,15 +114,23 @@ fn unfold(out: &mut String, folded: &mut usize) {
     }
 }
 
-/// A field's value as shown; `name` names the object a link leads to.
-pub fn value(v: &Value, name: &dyn Fn(u64) -> String) -> String {
+/// Object `id` as a decision needs it: names may repeat, numbers do not.
+fn object(id: u64, name: &dyn Fn(u64) -> Option<String>) -> String {
+    match name(id) {
+        Some(n) => format!("{} (object {id})", visible(&n)),
+        None => format!("object {id}"),
+    }
+}
+
+/// A field's value as shown; `name` names the object a link leads to, if it is known.
+pub fn value(v: &Value, name: &dyn Fn(u64) -> Option<String>) -> String {
     match v {
         Value::Text(t) => format!("\u{201c}{}\u{201d}", visible(t)),
         Value::Integer(n) => format!("{n}"),
         Value::Boolean(b) => if *b { "yes" } else { "no" }.into(),
-        Value::Reference(r) if r.revision == 0 => format!("link to {}", visible(&name(r.id))),
+        Value::Reference(r) if r.revision == 0 => format!("link to {}", object(r.id, name)),
         Value::Reference(r) => {
-            format!("link to {}, revision {}", visible(&name(r.id)), r.revision)
+            format!("link to {}, revision {}", object(r.id, name), r.revision)
         }
     }
 }
@@ -131,7 +141,7 @@ pub fn fields(
     parts: &[Part],
     before: &Properties,
     after: &Properties,
-    name: &dyn Fn(u64) -> String,
+    name: &dyn Fn(u64) -> Option<String>,
 ) -> Vec<String> {
     let both = |key: &str| {
         let one = |p: &Properties| p.get(key).map_or("none".into(), |v| value(v, name));
@@ -152,7 +162,7 @@ pub fn fields(
                 };
                 out.push(format!(
                     "{key}: live link to {}, {} -> {}",
-                    visible(&name(a.id)),
+                    object(a.id, name),
                     rev(a.rev),
                     rev(b.rev)
                 ));
@@ -179,12 +189,18 @@ pub fn fingerprint(data: &[u8]) -> String {
     h.finalize().iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// An object as it is now, for [`proposal`].
+/// Which of the proposals `waiting` is the one that was `shown` (object, number). When it is
+/// gone, decided or replaced by its proposer, none is: the next one in its place would be
+/// decided on, by a second click or key, without having been read.
+pub fn still_waiting(waiting: &[Pending], shown: Option<(u64, u64)>) -> Option<usize> {
+    let shown = shown?;
+    waiting.iter().position(|p| (p.id, p.number) == shown)
+}
+
+/// An object as it is now, for [`proposal`]; its name, collection and trash state come with
+/// the review itself.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Before {
-    pub name: String,
-    pub collection: String,
-    pub trashed: bool,
     pub properties: Properties,
     pub binding: Option<Reference>,
     pub schema: Option<Schema>,
@@ -195,7 +211,12 @@ pub struct Before {
 
 /// Everything proposal `r` changes in an object that is `now`, both values of each part,
 /// and what follows it. `content` is what the object would hold.
-pub fn proposal(now: &Before, r: &Review, content: &[u8], name: &dyn Fn(u64) -> String) -> String {
+pub fn proposal(
+    now: &Before,
+    r: &Review,
+    content: &[u8],
+    name: &dyn Fn(u64) -> Option<String>,
+) -> String {
     let mut out = String::new();
     let mut say = |s: String| {
         out.push_str(&s);
@@ -215,18 +236,15 @@ pub fn proposal(now: &Before, r: &Review, content: &[u8], name: &dyn Fn(u64) -> 
     if r.blind {
         say("Part of this change concerns something that is not shared with you: you cannot approve it. Ask the proposer to share it, or refuse.".into());
     }
-    if now.name != r.name {
-        say(format!(
-            "Name: {} -> {}",
-            quoted(&now.name),
-            quoted(&r.name)
-        ));
+    let (name_now, collection_now, trashed_now) = &r.was;
+    if *name_now != r.name {
+        say(format!("Name: {} -> {}", quoted(name_now), quoted(&r.name)));
     }
-    if now.collection != r.collection {
-        let (a, b) = (quoted(&now.collection), quoted(&r.collection));
+    if *collection_now != r.collection {
+        let (a, b) = (quoted(collection_now), quoted(&r.collection));
         say(format!("Collection: {a} -> {b}"));
     }
-    if now.trashed != r.trashed {
+    if *trashed_now != r.trashed {
         say(if r.trashed {
             "Moves to the Trash".into()
         } else {
@@ -236,7 +254,7 @@ pub fn proposal(now: &Before, r: &Review, content: &[u8], name: &dyn Fn(u64) -> 
     if now.binding != r.binding {
         let of = |b: &Option<Reference>| {
             b.map_or("none".into(), |b| {
-                format!("{}, revision {}", visible(&name(b.id)), b.revision)
+                format!("{}, revision {}", object(b.id, name), b.revision)
             })
         };
         say(format!("Type: {} -> {}", of(&now.binding), of(&r.binding)));
@@ -292,7 +310,7 @@ pub fn proposal(now: &Before, r: &Review, content: &[u8], name: &dyn Fn(u64) -> 
             say(text(&old, &new));
         }
     }
-    if r.impact.is_empty() {
+    if r.impact.is_empty() && !r.more {
         say("No other document you can see follows it.".into());
     } else {
         say("Documents that follow it through live links:".into());
@@ -301,7 +319,10 @@ pub fn proposal(now: &Before, r: &Review, content: &[u8], name: &dyn Fn(u64) -> 
                 1 => "direct".into(),
                 n => format!("{n} steps"),
             };
-            say(format!("\u{2022} {} ({steps})", visible(&name(i.id))));
+            say(format!("\u{2022} {} ({steps})", object(i.id, name)));
+        }
+        if r.more {
+            say("... and more: only the nearest are listed.".into());
         }
     }
     out
@@ -430,14 +451,44 @@ mod tests {
             Part::Field("turn".into()),
         ];
         assert_eq!(
-            fields(&parts, &before, &after, &|_| "Quote".into()),
+            fields(&parts, &before, &after, &|_| Some("Quote".into())),
             [
                 "cost: 3 -> none",
-                "live: live link to Quote, revision 1 -> revision 2",
+                "live: live link to Quote (object 4), revision 1 -> revision 2",
                 "ok: none -> yes",
-                "turn: link to Quote, revision 2 -> \u{201c}no\u{201d}",
+                "turn: link to Quote (object 4), revision 2 -> \u{201c}no\u{201d}",
             ]
         );
+    }
+
+    #[test]
+    fn only_the_proposal_that_was_shown_stays_chosen() {
+        let p = |id, number| Pending {
+            id,
+            number,
+            ..Pending::default()
+        };
+        let waiting = [p(4, 1), p(9, 3)];
+        assert_eq!(still_waiting(&waiting, Some((9, 3))), Some(1));
+        assert_eq!(still_waiting(&waiting, Some((9, 2))), None, "replaced");
+        assert_eq!(still_waiting(&waiting[..1], Some((9, 3))), None, "decided");
+        assert_eq!(still_waiting(&waiting, None), None, "just opened");
+    }
+
+    #[test]
+    fn what_cannot_be_seen_is_written_out() {
+        for c in [
+            '\u{3164}',
+            '\u{34f}',
+            '\u{fe0f}',
+            '\u{a0}',
+            '\u{200b}',
+            '\u{202e}',
+            '\u{e0101}',
+        ] {
+            assert_eq!(visible(&format!("a{c}")), format!("a<U+{:04X}>", c as u32));
+        }
+        assert_eq!(visible("perché 中 é"), "perché 中 é");
     }
 
     #[test]
@@ -447,7 +498,6 @@ mod tests {
             required,
         };
         let now = Before {
-            name: "Contratto".into(),
             properties: Properties::from([("costo".into(), Value::Integer(3))]),
             content: b"uno\ndue".to_vec(),
             schema: Some(Schema::from([("a".into(), rule(false))])),
@@ -461,6 +511,8 @@ mod tests {
             parts: alloc::vec![Part::Text, Part::Field("costo".into()), Part::Name],
             blind: false,
             is_file: false,
+            was: ("Contratto".into(), "Legale".into(), false),
+            more: false,
             name: "Contratto\u{202e}".into(),
             collection: "Casa".into(),
             trashed: true,
@@ -473,15 +525,15 @@ mod tests {
             digest: [0; 32],
             impact: alloc::vec![crate::graph::Impact { id: 7, distance: 2 }],
         };
-        let name = |id| format!("n{id}");
+        let name = |id| (id != 7).then(|| format!("n{id}"));
         assert_eq!(
             proposal(&now, &r, b"uno\ntre", &name),
             "Name: \u{201c}Contratto\u{201d} -> \u{201c}Contratto<U+202E>\u{201d}\n\
-             Collection: none -> \u{201c}Casa\u{201d}\nMoves to the Trash\n\
-             Type: none -> n5, revision 2\nType field a: Text -> Text, required\n\
+             Collection: \u{201c}Legale\u{201d} -> \u{201c}Casa\u{201d}\nMoves to the Trash\n\
+             Type: none -> n5 (object 5), revision 2\nType field a: Text -> Text, required\n\
              Type field b: none -> Text\ncosto: 3 -> 9\n\nText (- before, + after):\n\
              \u{20} uno\n- due\n+ tre\n\n\
-             Documents that follow it through live links:\n\u{2022} n7 (2 steps)\n"
+             Documents that follow it through live links:\n\u{2022} object 7 (2 steps)\n"
         );
         r = Review {
             parts: alloc::vec![Part::Text, Part::File],
@@ -489,6 +541,7 @@ mod tests {
             blind: true,
             restores: 1,
             impact: Vec::new(),
+            more: true,
             ..r
         };
         let shown = proposal(&now, &r, &[0, 1], &name);
@@ -498,7 +551,7 @@ mod tests {
             "Before: text of 7 bytes",
             "After:  file of 2 bytes, SHA-256 b413f47d13ee2fe6c845b2ee141af81de858df4ec549a58b7970bb96645bc8d2",
             "- uno\n- due",
-            "No other document",
+            "only the nearest are listed",
         ] {
             assert!(shown.contains(want), "{want}: {shown}");
         }

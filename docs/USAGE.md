@@ -42,10 +42,12 @@ editing can make it require approval: the check button in the header (Ctrl+P), t
 directly: saving it in the Editor, setting or removing a field, a link or a type, importing a
 file as a new revision, renaming, moving, trashing and restoring are kept as a proposal
 ("Proposed: it waits for another person's approval"). What you change on the same revision
-joins one proposal. The header says how many wait; readers see only "requires approval".
+joins one proposal; a restore does not mix with other changes (withdraw the first in
+Approvals). The header says how many wait; readers see only "requires approval".
 
 Another person who can edit the document opens **Approvals** from the launcher: on the left
-every proposal waiting for them (and their own), on the right the whole change: name,
+every proposal waiting for them (and their own); choose one and read, on the right, the whole
+change: name,
 collection, Trash, type, each field and link before and after, the text line by line
 (`-` before, `+` after), a file's size and SHA-256, and the documents that follow it through
 live links. **Approve** (Ctrl+Enter) applies exactly that, all of it, as one revision;

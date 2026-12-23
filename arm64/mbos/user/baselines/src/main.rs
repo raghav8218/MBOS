@@ -121,7 +121,7 @@ fn describe(f: Failure) -> String {
     match f {
         Failure::Service(ModelError::Denied) => "Not allowed, or no longer there".into(),
         Failure::Service(ModelError::Conflict) => {
-            "A document changed meanwhile: look again and retry".into()
+            "A document changed meanwhile, or your proposal on it waits in Approvals: look again and retry".into()
         }
         Failure::Service(ModelError::Exhausted) => "No room for this".into(),
         Failure::Service(ModelError::Unavailable) => "The document store is unavailable".into(),
@@ -315,11 +315,15 @@ impl Baselines {
         }
     }
 
-    fn name_of(&self, id: u64) -> String {
+    fn known(&self, id: u64) -> Option<String> {
         self.names
             .iter()
             .find(|e| e.id == id)
-            .map_or_else(|| format!("object {id}"), |e| e.name.clone())
+            .map(|e| e.name.clone())
+    }
+
+    fn name_of(&self, id: u64) -> String {
+        self.known(id).unwrap_or_else(|| format!("object {id}"))
     }
 
     fn set_rows(ui: &mut Ui<Msg>, list: WidgetId, rows: Vec<String>, at: Option<usize>) {
@@ -569,7 +573,7 @@ impl Baselines {
                 }
                 None => out.push_str(&format!(
                     "{k} = {}\n",
-                    review::value(v, &|id| self.name_of(id))
+                    review::value(v, &|id| self.known(id))
                 )),
             }
         }
@@ -595,7 +599,7 @@ impl Baselines {
         if d.kind == Kind::Changed || d.kind == Kind::Follows {
             let (_, before, _) = self.ask(ui, |c| c.properties(d.id, d.before))?;
             let (_, after, _) = self.ask(ui, |c| c.properties(d.id, d.after))?;
-            for l in review::fields(&d.parts, &before, &after, &|id| self.name_of(id)) {
+            for l in review::fields(&d.parts, &before, &after, &|id| self.known(id)) {
                 out.push_str(&l);
                 out.push('\n');
             }

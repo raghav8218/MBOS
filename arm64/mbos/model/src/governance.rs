@@ -716,6 +716,7 @@ mod tests {
                 base,
                 candidate,
                 reason: "tutto insieme".into(),
+                joins: false,
             },
         ))
         .map(|(_, n)| n)
@@ -738,6 +739,72 @@ mod tests {
             trashed: Some(true),
             ..Draft::default()
         }
+    }
+
+    /// Edits made one after the other are one proposal, and the journal holds each once: a
+    /// large text is not written again with every small change (finding A5).
+    #[test]
+    fn joined_edits_record_only_what_they_add() {
+        let (mut s, id) = governed();
+        let ask = |s: &mut Store, candidate: Candidate, reason: &str| {
+            let r = rec(
+                BRUNO,
+                Change::ProposeObject {
+                    id,
+                    base: 1,
+                    candidate,
+                    reason: reason.into(),
+                    joins: true,
+                },
+            );
+            let size = r.encode().len();
+            s.apply(r).map(|_| size)
+        };
+        let edit = Candidate::Edit;
+        let text = Draft {
+            content: Some(Content::Text("x".repeat(MAX_TEXT - 100))),
+            ..Draft::default()
+        };
+        ask(&mut s, edit(text.clone()), "perch\u{e9}").unwrap();
+        let before = s.projected();
+        for i in 0..64 {
+            let name = Some(alloc::format!("Nome {i}"));
+            let d = Draft {
+                name,
+                ..Draft::default()
+            };
+            assert!(ask(&mut s, edit(d), "").unwrap() < 100);
+        }
+        assert!(s.projected() - before < 64 * 1024);
+        assert_eq!(s.governance.pending.len(), 1);
+        let p = s.governance.edit_of(id, BRUNO).unwrap().clone();
+        let all = Draft {
+            name: Some("Nome 63".into()),
+            ..text
+        };
+        assert_eq!((p.candidate, p.number), (edit(all), 65));
+        assert_eq!(p.reason, "perch\u{e9}", "kept");
+        // Nothing asked, and a restore: the waiting edit is not lost.
+        let kept = s.governance.clone();
+        assert_eq!(
+            ask(&mut s, edit(Draft::default()), ""),
+            Err(Error::Malformed)
+        );
+        let back = Candidate::Restore {
+            rev: 1,
+            baseline: 0,
+        };
+        assert_eq!(ask(&mut s, back.clone(), ""), Err(Error::Conflict));
+        assert_eq!(s.governance, kept);
+        // The other way round too.
+        decide(&mut s, BRUNO, kept.last, false).unwrap();
+        ask(&mut s, back.clone(), "").unwrap();
+        let d = Draft {
+            name: Some("Altro".into()),
+            ..Draft::default()
+        };
+        assert_eq!(ask(&mut s, edit(d), ""), Err(Error::Conflict));
+        assert_eq!(s.governance.edit_of(id, BRUNO).unwrap().candidate, back);
     }
 
     #[test]
@@ -1031,6 +1098,7 @@ mod tests {
                 base: 1,
                 candidate: text(MAX_TEXT),
                 reason: "r".repeat(MAX_NAME),
+                joins: true,
             },
         };
         assert!(largest.encode().len() <= crate::journal::MAX_BODY);
@@ -1069,6 +1137,7 @@ mod tests {
                     base: 2,
                     candidate,
                     reason: "".into(),
+                    joins: true,
                 },
             );
             let b = r.encode();

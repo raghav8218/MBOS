@@ -40,7 +40,9 @@ with the run of each commit.
   baselines; the plan is shown first and then done exactly.
 - **Agents that propose.** A program gets a grant to one document, proposes, and decides
   nothing. An approved effect is carried out once by a simulated receiver. The agent in this
-  release is a short script: there is no AI model behind it.
+  release is a short script: there is no AI model behind it. (**Agent** in the launcher is
+  something else: vibeOS's own chat program. It needs a network and a key, has no access to
+  documents, and must not be given a real key.)
 
 ## Known limits
 
@@ -55,6 +57,7 @@ with the run of each commit.
 - No scenario of the
   [ASOT Challenge Suite](https://github.com/timetravel0/MBOS/blob/master/docs/ASOT_CHALLENGE_SUITE.md)
   passes as a whole; single oracles do.
+- The acceptance program `/bin/mbos-test` is in the image; it has no rights of its own.
 - The interface is in English, the built-in guide in Italian.
 - In this image HTTPS to any server fails: it carries no trust anchors, so that it neither
   depends on the machine that built it nor trusts that machine's roots.

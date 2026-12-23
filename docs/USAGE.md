@@ -113,9 +113,28 @@ first dated change is refused ("No dated history before …"), never shown as to
 state. Clear the field and press Enter, or pick a revision or another document, to go
 back. Times come from the machine's clock (see "Who, when and why").
 
+**Baselines** ([ADR-0029](adr/0029-arm64-baselines.md)). A baseline keeps, under a name,
+the exact revision of every document you can read (outside the Trash) as it is now. In
+Documents press the clock button or Ctrl+H. *Create*: type a name (and a reason) at the
+bottom left and press Enter or **Create baseline**; tick **Other persons may see it** to
+share it: each person then finds in it only the documents they may read, and nobody sees it
+who may read none. *Open*: pick it on the left; the window shows its contents, always
+read-only: each document's text and fields as they were, and for each link the revision it
+led to then ("not in this baseline" when its target was not kept). *Compare*: choose in
+**Show** (Ctrl+L) what differs now, or in another baseline: documents added, removed or
+changed, with the whole difference (`-` before, `+` after), and documents that did not change
+but whose live links lead elsewhere. *Restore*: **Restore this document…** (Ctrl+R) or
+**Restore everything changed…** (Ctrl+Shift+R) says what will be restored and what follows it
+through live links, then adds to each a new revision that repeats the kept one: all of them
+or, if one cannot be changed (not yours to edit, requires approval, changed meanwhile), none.
+History keeps the revisions between, and names the baseline as the source. Names,
+collections and permissions are not restored. A baseline cannot be changed or deleted; a
+person can make 64. Tests: `model-test.py` phases `baselines`, `baselines-again` and two power
+cuts; `cargo xtask e2e --only mbos` (screenshots mbos-40 to mbos-44).
+
 **Who, when and why.** Every change is stamped by the model service with the time (the
 machine's clock, UTC), the user and where it came from (`desktop`, `editor`, `restore`,
-`import:<file>`); History lists the date of each revision and Details starts with
+`baseline:<identity>`, `import:<file>`); History lists the date of each revision and Details starts with
 "Changed <time> · <user> · <source>". Type a reason in **Reason (optional)** under
 History (Ctrl+J) before a change made in Documents (restore, rename, move, Trash,
 create, import): Details then shows "Reason …" for that revision. The Editor does not ask

@@ -1,0 +1,16 @@
+[package]
+name = "baselines"
+version = "0.1.0"
+edition = "2024"
+
+[[bin]]
+name = "baselines"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+vibe-rt = { workspace = true }
+vibe-ui = { workspace = true }
+vibe-app = { workspace = true }
+mbos-client = { workspace = true }

@@ -41,7 +41,9 @@ fn target(change: &Change) -> u64 {
         | Change::Login { .. }
         | Change::Logout { .. }
         | Change::LoginFailed { .. }
-        | Change::Decide { .. } => 0,
+        | Change::Decide { .. }
+        | Change::Baseline { .. }
+        | Change::RestoreBaseline { .. } => 0,
     }
 }
 

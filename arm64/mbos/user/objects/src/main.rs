@@ -46,6 +46,9 @@
 //! Thread (Ctrl+G) opens the Thread view of the selected document: what it links to and
 //! what links to it, drawn, over a read-only channel of this app's principal (ADR-0025).
 //!
+//! Baselines (Ctrl+H) opens the window that keeps, compares and restores named baselines of
+//! everything this person may read (ADR-0029).
+//!
 //! Keyboard: Ctrl+N new document name, Enter or Ctrl+O open in the Editor, Ctrl+R restore
 //! the revision shown, Ctrl+F search, Ctrl+L places, F2 rename, Ctrl+M collection, Ctrl+D
 //! Trash / Put Back, Ctrl+J reason for the next change, Ctrl+K field editor, Ctrl+T as of
@@ -84,6 +87,7 @@ enum Msg {
     Open(usize),
     OpenSelected,
     Thread,
+    Baselines,
     NewName,
     Create,
     PickRev(usize),
@@ -548,6 +552,9 @@ impl Explorer {
                                 .align_items(Align::Center)
                                 .children(|b| {
                                     b.heading("Documents").fill();
+                                    b.icon_button(Icon::Clock)
+                                        .on_click(Msg::Baselines)
+                                        .tooltip("Baselines: keep, compare and restore everything as it was (Ctrl+H)");
                                     b.icon_button(Icon::Upload)
                                         .on_click(Msg::Import)
                                         .tooltip("Import a file (Ctrl+I; as a new revision of this document: Ctrl+Shift+I)");
@@ -593,11 +600,7 @@ impl Explorer {
                         .spacing(10)
                         .children(|b| {
                             b.row().spacing(8).children(|b| {
-                                b.column().fill().spacing(2).children(|b| {
-                                    b.title("No document selected").bind(&mut e.title);
-                                    b.caption("Create a document or pick one on the left.")
-                                        .bind(&mut e.meta);
-                                });
+                                b.title("No document selected").fill().bind(&mut e.title);
                                 // Left of the others: they keep their places (ADR-0027, 0028).
                                 b.icon_button(Icon::Check)
                                     .on_click(Msg::Approval)
@@ -626,6 +629,10 @@ impl Explorer {
                                     .on_click(Msg::OpenSelected)
                                     .bind(&mut e.open_btn);
                             });
+                            // Its own line: who shares it and what waits for approval must
+                            // not be cut by the buttons.
+                            b.caption("Create a document or pick one on the left.")
+                                .bind(&mut e.meta);
                             b.row().spacing(8).align_items(Align::Center).children(|b| {
                                 b.label("Name").small().dim();
                                 b.text_field("")
@@ -754,6 +761,7 @@ impl Explorer {
             Key::Char('k') if m.ctrl => Some(Msg::FocusField),
             Key::Char('t') if m.ctrl => Some(Msg::FocusAsOf),
             Key::Char('g') if m.ctrl => Some(Msg::Thread),
+            Key::Char('h') if m.ctrl => Some(Msg::Baselines),
             Key::F(2) => Some(Msg::FocusRename),
             _ => None,
         });
@@ -2727,6 +2735,23 @@ impl Explorer {
         }
     }
 
+    /// The person's baselines, over a channel of this app's principal without the backup
+    /// grant (ADR-0029).
+    fn baselines(&mut self, ui: &mut Ui<Msg>) {
+        let h = match self.client.as_mut().map(|c| c.delegate()) {
+            Some(Ok(h)) => h,
+            Some(Err(f)) => return self.say(ui, &describe(f)),
+            None => return,
+        };
+        match Command::new("/bin/baselines").handle(h).spawn() {
+            Ok(p) => {
+                println!("objects: opened Baselines (pid {})", p.pid());
+                self.say(ui, "Opened Baselines");
+            }
+            Err(e) => self.say(ui, &format!("Cannot start Baselines ({e:?})")),
+        }
+    }
+
     fn ask_restore(&mut self, ui: &mut Ui<Msg>) {
         if self.id.is_none() || self.rev == self.latest {
             return;
@@ -2807,6 +2832,7 @@ impl App for Explorer {
             }
             Msg::OpenSelected => self.open(ui),
             Msg::Thread => self.thread(ui),
+            Msg::Baselines => self.baselines(ui),
             Msg::NewName => {}
             Msg::Create => self.create(ui),
             Msg::PickRev(i) => {

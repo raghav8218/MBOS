@@ -29,7 +29,8 @@ flowchart TD
   references, schemas, bytes, impact and trace ([ADR-0022](adr/0022-arm64-record-provenance.md),
   [ADR-0023](adr/0023-arm64-types-over-ipc.md), [ADR-0024](adr/0024-arm64-file-content.md)).
 - **Applications.** Documents (browse, organize, details, history, impact), the Editor (one
-  object, scoped channel) and Thread (read-only graph of sources and consumers).
+  object, scoped channel), Thread (read-only graph of sources and consumers) and Baselines (named exact
+  configurations: contents, comparison, restore; [ADR-0029](adr/0029-arm64-baselines.md)).
 
 [ADR-0012](adr/0012-secure-model-native-os.md) sets the mandate: model objects define desired
 state and policy; a reference monitor mediates real access.

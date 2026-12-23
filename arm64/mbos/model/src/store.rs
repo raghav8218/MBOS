@@ -11,6 +11,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::acl::{self, Account, Acl};
+use crate::baseline::{self, Baseline};
 use crate::codec::{Reader, Writer};
 use crate::governance::{self, Governance};
 use crate::{
@@ -190,6 +191,20 @@ pub enum Change {
         approve: bool,
         baseline: [u8; 32],
     },
+    /// A named baseline (ADR-0029): `objects`, by identity, at their current revisions.
+    /// `id` is a random number no other baseline has.
+    Baseline {
+        id: u64,
+        name: String,
+        shared: bool,
+        objects: Vec<(u64, u64)>,
+    },
+    /// Each `(object, base)` gets a new revision repeating the one `baseline` froze (and
+    /// leaves the trash): all of them, or none.
+    RestoreBaseline {
+        baseline: u64,
+        objects: Vec<(u64, u64)>,
+    },
 }
 
 /// An object attribute other than its text.
@@ -252,6 +267,24 @@ const LOGIN_FAILED: u8 = 16;
 const GOVERN: u8 = 17;
 const PROPOSE: u8 = 18;
 const DECIDE: u8 = 19;
+const BASELINE: u8 = 20;
+const RESTORE_BASELINE: u8 = 21;
+
+/// `(object, number)` pairs, as baselines and their restores carry them.
+pub(crate) fn encode_pairs(pairs: &[(u64, u64)], w: &mut Writer) {
+    w.u32(pairs.len() as u32);
+    for (a, b) in pairs {
+        w.u64(*a).u64(*b);
+    }
+}
+
+pub(crate) fn decode_pairs(r: &mut Reader, max: usize) -> Result<Vec<(u64, u64)>, Error> {
+    let n = r.u32()? as usize;
+    if n > max {
+        return Err(Error::Malformed);
+    }
+    (0..n).map(|_| Ok((r.u64()?, r.u64()?))).collect()
+}
 
 impl Record {
     pub fn encode(&self) -> Vec<u8> {
@@ -376,6 +409,21 @@ impl Record {
                 .u64(*proposal)
                 .u8(*approve as u8)
                 .bytes(baseline),
+            Change::Baseline {
+                id,
+                name,
+                shared,
+                objects,
+            } => {
+                w.u8(BASELINE).u64(*id).str(name).u8(*shared as u8);
+                encode_pairs(objects, &mut w);
+                &mut w
+            }
+            Change::RestoreBaseline { baseline, objects } => {
+                w.u8(RESTORE_BASELINE).u64(*baseline);
+                encode_pairs(objects, &mut w);
+                &mut w
+            }
         };
         w.0
     }
@@ -493,6 +541,16 @@ impl Record {
                 approve: flag(r.u8()?)?,
                 baseline: array(r.bytes(32)?)?,
             },
+            BASELINE => Change::Baseline {
+                id: r.u64()?,
+                name: r.str(MAX_NAME)?,
+                shared: flag(r.u8()?)?,
+                objects: decode_pairs(&mut r, baseline::MAX_OBJECTS)?,
+            },
+            RESTORE_BASELINE => Change::RestoreBaseline {
+                baseline: r.u64()?,
+                objects: decode_pairs(&mut r, baseline::MAX_RESTORE)?,
+            },
             _ => return Err(Error::Malformed),
         };
         r.end()?;
@@ -518,12 +576,62 @@ pub struct Revision {
     pub stamp: Option<Stamp>,
     pub approval: Option<Approval>,
     pub restored_from: u64,
+    /// The baseline a restore took `restored_from` from (0: none).
+    pub baseline: u64,
     pub text: Rc<String>,
     pub properties: Properties,
     pub schema: Option<Schema>,
     pub binding: Option<Reference>,
     /// File content of any kind (then `text` is empty), shared by the revisions that keep it.
     pub data: Option<Rc<Vec<u8>>>,
+}
+
+impl Revision {
+    /// An empty first revision.
+    fn first(principal: u32, stamp: Option<Stamp>) -> Revision {
+        Revision {
+            principal,
+            stamp,
+            approval: None,
+            restored_from: 0,
+            baseline: 0,
+            text: Rc::new(String::new()),
+            properties: Properties::new(),
+            schema: None,
+            binding: None,
+            data: None,
+        }
+    }
+
+    /// A revision with this one's content, made by `principal`.
+    fn again(&self, principal: u32, stamp: Option<Stamp>) -> Revision {
+        Revision {
+            principal,
+            stamp,
+            approval: None,
+            restored_from: 0,
+            baseline: 0,
+            ..self.clone()
+        }
+    }
+
+    /// Whether this revision holds what `other` holds, whoever made it.
+    pub fn same_content(&self, other: &Revision) -> bool {
+        self.text == other.text
+            && self.data == other.data
+            && self.properties == other.properties
+            && self.schema == other.schema
+            && self.binding == other.binding
+    }
+
+    /// `text` as this revision's text, sharing the memory when it repeats it.
+    fn share(&self, text: String) -> Rc<String> {
+        if self.text.as_str() == text.as_str() {
+            Rc::clone(&self.text)
+        } else {
+            Rc::new(text)
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -544,6 +652,24 @@ fn count_at(times: impl Iterator<Item = u64>, time: u64) -> usize {
 }
 
 impl Object {
+    fn new(name: String, first: Revision) -> Object {
+        Object {
+            names: alloc::vec![(first.stamp.as_ref().map_or(0, |t| t.time), name.clone())],
+            name,
+            collection: String::new(),
+            trashed: false,
+            revisions: alloc::vec![first],
+        }
+    }
+
+    /// Whether revision `rev` may become current again: the object stays what it is (a
+    /// type, an entity of one type, or neither).
+    fn can_repeat(&self, rev: &Revision) -> bool {
+        let now = self.latest();
+        rev.schema.is_some() == now.schema.is_some()
+            && rev.binding.map(|b| b.id) == now.binding.map(|b| b.id)
+    }
+
     pub fn revision(&self) -> u64 {
         self.revisions.len() as u64
     }
@@ -628,6 +754,8 @@ pub struct Store {
     pub acl: Acl,
     /// Documents that require approval and the pending proposals (ADR-0028).
     pub governance: Governance,
+    /// Named baselines (ADR-0029), by their random identity.
+    pub baselines: BTreeMap<u64, Baseline>,
     pub objects: BTreeMap<u64, Object>,
     projected_bytes: usize,
     /// A stamped record was applied: every later one must be stamped too.
@@ -730,11 +858,8 @@ impl Store {
                     return Err(Error::Malformed);
                 }
                 if *restored_from != 0
-                    && o.at(*restored_from).is_none_or(|r| {
-                        r.text.as_str() != text.as_str()
-                            || r.schema.is_some() != o.latest().schema.is_some()
-                            || r.binding.map(|b| b.id) != o.latest().binding.map(|b| b.id)
-                    })
+                    && o.at(*restored_from)
+                        .is_none_or(|r| r.text.as_str() != text.as_str() || !o.can_repeat(r))
                 {
                     return Err(Error::Malformed);
                 }
@@ -839,6 +964,9 @@ impl Store {
             Change::Govern { .. } | Change::Propose { .. } | Change::Decide { .. } => {
                 self.check_governance(rec.principal, &rec.change)?
             }
+            Change::Baseline { .. } | Change::RestoreBaseline { .. } => {
+                self.check_baseline(rec.principal, &rec.change)?
+            }
             change => self.check_acl(rec.principal, change)?,
         }
         let cost = self.cost(&rec.change)? + stamp_cost(rec);
@@ -918,6 +1046,78 @@ impl Store {
             _ => unreachable!("object changes are checked by check_change"),
         };
         if ok { Ok(()) } else { Err(Error::Malformed) }
+    }
+
+    /// Whether `by` may read (`write`: write) `id`, as [`Store::can`], and is not a person
+    /// whose account is disabled.
+    fn allowed(&self, by: u32, id: u64, write: bool) -> bool {
+        self.can(by, id, write)
+            && (!self.acl.enforced() || self.acl.accounts.get(&by).is_some_and(|a| a.enabled))
+    }
+
+    /// The checks of the baseline records (ADR-0029). A baseline names each object once, at
+    /// the revision current in this very record: a manifest that says anything else is
+    /// refused on commit and is damage on replay.
+    fn check_baseline(&self, by: u32, change: &Change) -> Result<(), Error> {
+        let (Change::Baseline { objects, .. } | Change::RestoreBaseline { objects, .. }) = change
+        else {
+            unreachable!("only baseline records");
+        };
+        if objects.is_empty() || !objects.windows(2).all(|w| w[0].0 < w[1].0) {
+            return Err(Error::Malformed);
+        }
+        match change {
+            Change::Baseline { id, name, .. } => {
+                if *id == 0
+                    || self.baselines.contains_key(id)
+                    || !valid_name(name)
+                    || objects.len() > baseline::MAX_OBJECTS
+                {
+                    return Err(Error::Malformed);
+                }
+                let mine = || self.baselines.values().filter(|b| b.by == by);
+                if mine().count() >= baseline::MAX_PER_PERSON {
+                    return Err(Error::Exhausted);
+                }
+                let lower = name.to_lowercase();
+                if mine().any(|b| b.name.to_lowercase() == lower) {
+                    return Err(Error::Conflict);
+                }
+                for &(id, rev) in objects {
+                    if !self.allowed(by, id, false) {
+                        return Err(Error::Denied);
+                    }
+                    let o = self.get(id).ok_or(Error::NotFound)?;
+                    if o.trashed || rev != o.revision() {
+                        return Err(Error::Conflict);
+                    }
+                }
+            }
+            Change::RestoreBaseline { baseline, .. } => {
+                if objects.len() > baseline::MAX_RESTORE {
+                    return Err(Error::Malformed);
+                }
+                let b = baseline::find(self, *baseline, by, |id| self.allowed(by, id, false))
+                    .ok_or(Error::Denied)?;
+                for &(id, base) in objects {
+                    // Not in the baseline, hidden and governed alike.
+                    let frozen = b.objects.get(&id).ok_or(Error::Denied)?;
+                    if !self.allowed(by, id, true) || self.governance.is_governed(id) {
+                        return Err(Error::Denied);
+                    }
+                    let o = self.get(id).ok_or(Error::NotFound)?;
+                    if base != o.revision() {
+                        return Err(Error::Conflict);
+                    }
+                    let source = o.at(frozen.rev).ok_or(Error::NotFound)?;
+                    if (frozen.rev == base && !o.trashed) || !o.can_repeat(source) {
+                        return Err(Error::Malformed);
+                    }
+                }
+            }
+            _ => unreachable!("only baseline records"),
+        }
+        Ok(())
     }
 
     /// The checks of the governance records (ADR-0028); `by` is the record's principal.
@@ -1119,6 +1319,18 @@ impl Store {
                 revision_cost(0, properties, schema) + MAX_NAME + 64
             }
             Change::Decide { .. } => 64,
+            Change::Baseline { objects, .. } => 512 + 2 * MAX_NAME + 96 * objects.len(),
+            Change::RestoreBaseline { baseline, objects } => {
+                let b = self.baselines.get(baseline).ok_or(Error::Denied)?;
+                let mut n = 0;
+                for (id, _) in objects {
+                    let rev = b.objects.get(id).map_or(0, |f| f.rev);
+                    let rev = self.get(*id).and_then(|o| o.at(rev));
+                    let rev = rev.ok_or(Error::NotFound)?;
+                    n += revision_cost(0, &rev.properties, rev.schema.as_ref());
+                }
+                n
+            }
         };
         Ok(cost)
     }
@@ -1139,28 +1351,11 @@ impl Store {
         let stamp = rec.stamp;
         Ok(match rec.change {
             Change::Create { id, name, text } => {
-                let revisions = alloc::vec![Revision {
-                    principal,
-                    stamp: stamp.clone(),
-                    approval: None,
-                    restored_from: 0,
+                let first = Revision {
                     text: Rc::new(text),
-                    properties: Properties::new(),
-                    schema: None,
-                    binding: None,
-                    data: None,
-                }];
-                let names = alloc::vec![(stamp.as_ref().map_or(0, |t| t.time), name.clone())];
-                self.objects.insert(
-                    id,
-                    Object {
-                        names,
-                        name,
-                        collection: String::new(),
-                        trashed: false,
-                        revisions,
-                    },
-                );
+                    ..Revision::first(principal, stamp)
+                };
+                self.objects.insert(id, Object::new(name, first));
                 (id, 1)
             }
             Change::Revise {
@@ -1170,31 +1365,20 @@ impl Store {
                 ..
             } => {
                 let o = self.objects.get_mut(&id).ok_or(Error::NotFound)?;
-                let source = if restored_from == 0 {
-                    o.latest()
+                // A restore brings back what it restores; a new text replaces a file's content.
+                let revision = if restored_from == 0 {
+                    let old = o.latest();
+                    Revision {
+                        text: old.share(text),
+                        data: None,
+                        ..old.again(principal, stamp)
+                    }
                 } else {
-                    o.at(restored_from).ok_or(Error::NotFound)?
-                };
-                let text = if source.text.as_str() == text.as_str() {
-                    Rc::clone(&source.text)
-                } else {
-                    Rc::new(text)
-                };
-                let revision = Revision {
-                    principal,
-                    stamp: stamp.clone(),
-                    approval: None,
-                    restored_from,
-                    text,
-                    properties: source.properties.clone(),
-                    schema: source.schema.clone(),
-                    binding: source.binding,
-                    // A restore brings back what it restores; a new text replaces a file's content.
-                    data: if restored_from == 0 {
-                        None
-                    } else {
-                        source.data.clone()
-                    },
+                    let source = o.at(restored_from).ok_or(Error::NotFound)?;
+                    Revision {
+                        restored_from,
+                        ..source.again(principal, stamp)
+                    }
                 };
                 o.revisions.push(revision);
                 (id, o.revision())
@@ -1210,58 +1394,34 @@ impl Store {
                 let o = self.objects.get_mut(&id).ok_or(Error::NotFound)?;
                 let old = o.latest();
                 let revision = Revision {
-                    principal,
-                    stamp: stamp.clone(),
                     approval: Some(Approval {
                         approver,
                         reason,
                         baseline,
                     }),
-                    restored_from: 0,
-                    text: if old.text.as_str() == text.as_str() {
-                        Rc::clone(&old.text)
-                    } else {
-                        Rc::new(text)
-                    },
-                    properties: old.properties.clone(),
-                    schema: old.schema.clone(),
-                    binding: old.binding,
+                    text: old.share(text),
                     data: None,
+                    ..old.again(principal, stamp)
                 };
                 o.revisions.push(revision);
                 (id, o.revision())
             }
             Change::Properties { id, properties, .. } => {
                 let o = self.objects.get_mut(&id).ok_or(Error::NotFound)?;
-                let (text, data) = (o.latest().text.clone(), o.latest().data.clone());
-                let binding = o.latest().binding;
-                o.revisions.push(Revision {
-                    principal,
-                    stamp: stamp.clone(),
-                    approval: None,
-                    restored_from: 0,
-                    text,
+                let revision = Revision {
                     properties,
-                    schema: None,
-                    binding,
-                    data,
-                });
+                    ..o.latest().again(principal, stamp)
+                };
+                o.revisions.push(revision);
                 (id, o.revision())
             }
             Change::DefineSchema { id, schema, .. } => {
                 let o = self.objects.get_mut(&id).ok_or(Error::NotFound)?;
-                let (text, data) = (o.latest().text.clone(), o.latest().data.clone());
-                o.revisions.push(Revision {
-                    principal,
-                    stamp: stamp.clone(),
-                    approval: None,
-                    restored_from: 0,
-                    text,
-                    properties: Properties::new(),
+                let revision = Revision {
                     schema: Some(schema),
-                    binding: None,
-                    data,
-                });
+                    ..o.latest().again(principal, stamp)
+                };
+                o.revisions.push(revision);
                 (id, o.revision())
             }
             Change::BindSchema {
@@ -1271,18 +1431,12 @@ impl Store {
                 ..
             } => {
                 let o = self.objects.get_mut(&id).ok_or(Error::NotFound)?;
-                let (text, data) = (o.latest().text.clone(), o.latest().data.clone());
-                o.revisions.push(Revision {
-                    principal,
-                    stamp: stamp.clone(),
-                    approval: None,
-                    restored_from: 0,
-                    text,
+                let revision = Revision {
                     properties,
-                    schema: None,
                     binding: Some(binding),
-                    data,
-                });
+                    ..o.latest().again(principal, stamp)
+                };
+                o.revisions.push(revision);
                 (id, o.revision())
             }
             Change::Bytes {
@@ -1291,43 +1445,19 @@ impl Store {
                 name,
                 data,
             } => {
-                let revisions = alloc::vec![Revision {
-                    principal,
-                    stamp: stamp.clone(),
-                    approval: None,
-                    restored_from: 0,
-                    text: Rc::new(String::new()),
-                    properties: Properties::new(),
-                    schema: None,
-                    binding: None,
+                let first = Revision {
                     data: Some(Rc::new(data)),
-                }];
-                let names = alloc::vec![(stamp.as_ref().map_or(0, |t| t.time), name.clone())];
-                self.objects.insert(
-                    id,
-                    Object {
-                        names,
-                        name,
-                        collection: String::new(),
-                        trashed: false,
-                        revisions,
-                    },
-                );
+                    ..Revision::first(principal, stamp)
+                };
+                self.objects.insert(id, Object::new(name, first));
                 (id, 1)
             }
             Change::Bytes { id, data, .. } => {
                 let o = self.objects.get_mut(&id).ok_or(Error::NotFound)?;
-                let old = o.latest();
                 let revision = Revision {
-                    principal,
-                    stamp: stamp.clone(),
-                    approval: None,
-                    restored_from: 0,
                     text: Rc::new(String::new()),
-                    properties: old.properties.clone(),
-                    schema: None,
-                    binding: old.binding,
                     data: Some(Rc::new(data)),
+                    ..o.latest().again(principal, stamp)
                 };
                 o.revisions.push(revision);
                 (id, o.revision())
@@ -1453,29 +1583,50 @@ impl Store {
                 let o = self.objects.get_mut(&p.id).ok_or(Error::NotFound)?;
                 let old = o.latest();
                 let revision = Revision {
-                    principal: p.by,
-                    stamp: stamp.clone(),
                     approval: Some(Approval {
                         approver: principal,
                         reason: p.reason,
                         baseline,
                     }),
-                    restored_from: 0,
-                    text: if old.text.as_str() == p.text.as_str() {
+                    text: if old.text == p.text {
                         Rc::clone(&old.text)
                     } else {
                         p.text
                     },
-                    properties: old.properties.clone(),
-                    schema: old.schema.clone(),
-                    binding: old.binding,
                     data: None,
+                    ..old.again(p.by, stamp)
                 };
                 o.revisions.push(revision);
                 let rev = o.revision();
                 // Proposals on the replaced revision can no longer apply.
                 self.governance.drop_on(p.id, |q| q.base == 0);
                 (p.id, rev)
+            }
+            Change::Baseline {
+                id,
+                name,
+                shared,
+                objects,
+            } => {
+                let b = Baseline::new(self, principal, name, shared, stamp, &objects);
+                self.baselines.insert(id, b);
+                (0, id)
+            }
+            Change::RestoreBaseline { baseline, objects } => {
+                let b = self.baselines.get(&baseline).ok_or(Error::Denied)?;
+                for (id, _) in objects {
+                    let from = b.objects.get(&id).ok_or(Error::Denied)?.rev;
+                    let o = self.objects.get_mut(&id).ok_or(Error::NotFound)?;
+                    let source = o.at(from).ok_or(Error::NotFound)?;
+                    let revision = Revision {
+                        restored_from: from,
+                        baseline,
+                        ..source.again(principal, stamp.clone())
+                    };
+                    o.revisions.push(revision);
+                    o.trashed = false;
+                }
+                (0, baseline)
             }
         })
     }

@@ -1,0 +1,21 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index e150c8d..cf41fe2 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -22,6 +22,16 @@ dependencies = [
+  "web",
+ ]
+ 
++[[package]]
++name = "baselines"
++version = "0.1.0"
++dependencies = [
++ "mbos-client",
++ "vibe-app",
++ "vibe-rt",
++ "vibe-ui",
++]
++
+ [[package]]
+ name = "calc"
+ version = "0.1.0"

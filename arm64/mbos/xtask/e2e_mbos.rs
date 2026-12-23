@@ -31,6 +31,7 @@
 //! for byte.
 //! Thread (end of boot 1): Ctrl+G on the guide's "Collegamenti" opens the read-only Thread
 //! view (a live and a pinned link drawn); a click selects a box; the window is closed.
+//! Baselines (`e2e_mbos_baselines.rs`) follow on the persons' disk.
 //! Host: the journal on the image replays (the guest's own `mbos-model` code) to exactly
 //! those revisions and attributes, each by the desktop principal, after the guide.
 
@@ -39,6 +40,9 @@ use std::time::Duration;
 
 use crate::e2e::{Image, Report, shot};
 use crate::screenshot::{Session, SessionOpts};
+
+#[path = "e2e_mbos_baselines.rs"]
+mod baselines;
 
 const T: Duration = Duration::from_secs(30);
 const NAME: &str = "Meeting notes";
@@ -510,7 +514,7 @@ fn governed(s: &mut Session, r: &mut Report, out: &Path) -> Result<(), String> {
     wait(s, r, "objects: proposal 1 approved");
     wait(s, r, "revision 2 of 2");
     evidence(s, r, "mbos-35-approved", out)?;
-    Ok(())
+    baselines::baselines(s, r, out)
 }
 
 fn boot(rest: &[String], quiet: bool, img: &Path) -> Result<Session, String> {
@@ -1909,6 +1913,8 @@ pub fn run(rest: &[String], quiet: bool, out: &Path) -> Result<(Report, usize), 
     }
     finish(s, out, "persons", &mut bad);
     res?;
+    let mut fs = vibe_fs::host::open_image(&img, true)?;
+    baselines::check_journal(&replay_journal(&mut fs)?, &mut r);
     Ok((r, bad))
 }
 

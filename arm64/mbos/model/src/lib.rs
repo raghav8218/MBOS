@@ -6,11 +6,13 @@
 //! * [`capability`]: the Linux broker's grant predicate, the same source file.
 //! * [`next_revision`]: authorization, revision precondition and overflow for one edit.
 //! * [`store`]: objects with immutable revisions, rebuilt only from the journal.
+//! * [`baseline`]: named exact configurations, compared and restored (ADR-0029).
 //! * [`journal`]: hash-chained record framing and crash recovery.
 //! * [`proto`]: the bounded client/service wire format.
 extern crate alloc;
 
 pub mod acl;
+pub mod baseline;
 pub mod capability;
 pub mod codec;
 #[cfg(test)]
@@ -22,6 +24,7 @@ pub mod journal;
 pub mod password;
 pub mod preview;
 pub mod proto;
+pub mod review;
 pub mod schema;
 pub mod semantic;
 pub mod store;

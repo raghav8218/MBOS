@@ -25,9 +25,9 @@ See [ADR-0012](adr/0012-secure-model-native-os.md). Every change affecting a tru
 | Network | Default off; authenticated TLS, rate limits, secure sessions | cross-origin, unauthenticated LAN, credential leakage denied |
 | Supply chain | Locked dependencies, SBOM, signed release, vulnerability review | altered artifact rejected |
 
-Current gaps (ARM64): authorization is principal-wide, with no durable per-object read ACL
-(P0); governance (preview and independent approval) is not mandatory on every commit (P0);
-journal records are not signed and a complete rewrite is detectable only against an
+Current gaps (ARM64): per-object permissions (ADR-0027) and mandatory approval (ADR-0028) hold
+for documents in the journal, not for files in `/data`; approval is not a trusted path; the
+disk image is not encrypted; journal records are not signed and a complete rewrite is detectable only against an
 independently kept head; the H3 IPC isolation changes await independent review. Status and
 evidence: [ROADMAP](ROADMAP.md). The Linux reference monitor and its controls (ADR-0013 to
 ADR-0019) were removed with that profile (ADR-0026).

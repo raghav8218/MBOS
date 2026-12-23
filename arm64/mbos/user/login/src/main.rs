@@ -326,6 +326,9 @@ impl People {
             match r {
                 Ok(()) => "Password changed.",
                 Err(Failure::Service(E::Denied)) => "The current password is not right.",
+                Err(Failure::Service(E::Exhausted)) => {
+                    "Too many wrong passwords: wait before trying again (30 seconds, then longer)."
+                }
                 Err(f) => failure(f),
             },
         );

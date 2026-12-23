@@ -572,15 +572,34 @@ mod tests {
         }
         s.apply(rec(ANNA, Change::Unshare { id, to: CARLA }))
             .unwrap();
-        // ... and if an administrator disables the other approver, the owner may end it.
+        // ... and an administrator who disables the other approver cannot end it alone.
         s.apply(rec(ANNA, Change::Disable { principal: BRUNO }))
             .unwrap();
         assert_eq!(
             s.apply(rec(BRUNO, Change::Govern { id, on: false })),
             Err(Error::Denied)
         );
-        s.apply(rec(ANNA, Change::Govern { id, on: false }))
-            .unwrap();
+        assert_eq!(
+            s.apply(rec(ANNA, Change::Govern { id, on: false })),
+            Err(Error::Denied),
+            "not alone by who disabled the other approver (ADR-0031)"
+        );
+        // Unsharing the disabled person does not hide what was done ...
+        assert_eq!(
+            s.apply(rec(ANNA, Change::Unshare { id, to: BRUNO })),
+            Err(Error::Denied)
+        );
+        // ... with another approver, ending it is again a decision of two.
+        let share = Change::Share {
+            id,
+            to: CARLA,
+            edit: true,
+        };
+        s.apply(rec(ANNA, share)).unwrap();
+        propose(&mut s, ANNA, id, 0, "").unwrap();
+        let n = s.governance.last;
+        assert_eq!(decide(&mut s, ANNA, n, true), Err(Error::Denied));
+        decide(&mut s, CARLA, n, true).unwrap();
         assert!(!s.governance.is_governed(id));
     }
 

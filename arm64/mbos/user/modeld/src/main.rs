@@ -37,7 +37,10 @@
 
 extern crate alloc;
 
+mod hasher;
+
 use alloc::collections::BTreeMap;
+use alloc::string::String;
 use alloc::vec::Vec;
 
 use mbos_model::baseline::{self, Side};
@@ -64,9 +67,11 @@ use vibe_rt::{Handle, println};
 
 vibe_rt::entry!(main);
 
-/// Most client channels served at once (one wait item each, plus the control channel); a
+/// Most client channels served at once (one wait item each, plus the fixed ones); a
 /// bind or delegation beyond is refused.
-const MAX_CLIENTS: usize = limits::WAIT_MANY_MAX - 1;
+const MAX_CLIENTS: usize = limits::WAIT_MANY_MAX - FIXED;
+/// Wait items before the channels: the control channel and the hasher.
+const FIXED: usize = 2;
 /// Most channels of one principal, so one app cannot take every slot.
 const MAX_PER_PRINCIPAL: usize = 16;
 // Every reply modeld has queued waits at a client end whose server end is still in `conns`
@@ -103,6 +108,9 @@ struct Who {
     write: bool,
     /// May take a backup of the whole journal and (with `write`) restore one.
     backup: bool,
+    /// May decide other persons' proposals: only the channel the launcher binds for its own
+    /// Approvals, never handed on (ADR-0031).
+    approve: bool,
     /// None for launcher-bound channels, unrestricted legacy delegated channels and read-only
     /// delegated channels (`DelegateRead`).
     object: Option<u64>,
@@ -119,10 +127,48 @@ struct Conn {
     /// channel is not read, so a client that stops reading stops being served, keeps only its
     /// own slot and endpoint budget, and is served again as soon as it reads.
     pending: Option<(Vec<u8>, Vec<Handle>)>,
+    /// The password hash its last request waits for; until it is answered the channel is not
+    /// read (`hasher`).
+    job: Option<Job>,
     /// A login channel (ADR-0027): only [`LoginRequest`]s, and the launcher's notice channel
     /// to tell a successful login on.
     login: Option<Channel>,
 }
+
+/// A request waiting for a password hash.
+struct Job {
+    token: u64,
+    seq: u32,
+    step: Step,
+}
+
+/// What a finished hash is for.
+enum Step {
+    /// A login: the account of that name, if enabled, and its stored hash.
+    Login(Option<u32>, bool, [u8; 32]),
+    /// The first account, or another one: its name and the salt of the new hash.
+    First(String, [u8; 16]),
+    Add(String, [u8; 16]),
+    /// A password change: first the current password against the stored hash, then the new.
+    Old([u8; 32], String),
+    New([u8; 16]),
+}
+
+/// A hash to compute before a request can be answered.
+struct Hash {
+    password: String,
+    salt: [u8; 16],
+    iterations: u32,
+    step: Step,
+}
+
+/// What the first half of a request on a password comes to.
+enum Begun<T> {
+    Answer(T),
+    Hash(Hash),
+}
+
+type LoginAnswer = (LoginReply, Option<SessionNotice>);
 
 /// Most bytes of appended parts held for all channels together.
 const MAX_DRAFTS: usize = 8 * 1024 * 1024;
@@ -154,6 +200,9 @@ struct Service {
     /// Random at every start: what turns the journal's head and a candidate into tokens
     /// that say nothing (`token`).
     secret: [u8; 32],
+    /// Wrong current passwords of each person since their last right one, and when the next
+    /// is looked at (monotonic). In memory only: a restart forgets them.
+    tries: BTreeMap<u32, (u32, u64)>,
 }
 
 impl Service {
@@ -172,6 +221,7 @@ impl Service {
             told: Operation::Read,
             login_after: 0,
             secret: [0; 32],
+            tries: BTreeMap::new(),
         };
         if vibe_rt::random::fill(&mut s.secret).is_err() {
             println!("modeld: no randomness for review tokens; refusing requests");
@@ -877,6 +927,10 @@ impl Service {
                 })
             }
             Request::ApproveProposal { id, number, digest } => {
+                // Never from an application's ordinary channel (ADR-0031).
+                if !s.approve {
+                    return Err(Error::Denied);
+                }
                 let (proposal, p) = self.waiting_for(s, id, number)?;
                 if self.blind(s, id, &p.candidate)? {
                     return Err(Error::Denied);
@@ -899,11 +953,16 @@ impl Service {
                 if s.object.is_some() || !self.may(s, id, Operation::Write) {
                     return Err(Error::Denied);
                 }
-                let (proposal, _) = self
+                let (proposal, p) = self
                     .store
                     .governance
                     .find(id, number)
                     .ok_or(Error::Denied)?;
+                // One's own is withdrawn from any write channel; deciding on another
+                // person's takes the approval channel.
+                if p.by != s.session.principal && !s.approve {
+                    return Err(Error::Denied);
+                }
                 self.commit(Record {
                     stamp: None,
                     principal: s.session.principal,
@@ -1191,7 +1250,8 @@ impl Service {
                 Ok(Reply::Shares(shares))
             }
             Request::Accounts => {
-                if !self.live(s) {
+                // For choosing whom to share with: not for a viewer or a one-document app.
+                if s.object.is_some() || !self.writer(s) {
                     return Err(Error::Denied);
                 }
                 let accounts = self
@@ -1223,57 +1283,8 @@ impl Service {
                     },
                 })
             }
-            Request::AddAccount { name, password } => {
-                let p = s.session.principal;
-                if s.object.is_some() || !self.writer(s) || !self.store.acl.is_admin(p) {
-                    return Err(Error::Denied);
-                }
-                if !mbos_model::password::acceptable(&password) {
-                    return Err(Error::Malformed);
-                }
-                let (salt, iterations, hash) = hashed(&password)?;
-                let principal = self.store.acl.next_principal();
-                self.commit(Record {
-                    stamp: None,
-                    principal: p,
-                    change: Change::Account {
-                        principal,
-                        name,
-                        admin: false,
-                        salt,
-                        iterations,
-                        hash,
-                    },
-                })?;
-                Ok(Reply::Account { principal })
-            }
-            Request::ChangePassword { old, new } => {
-                let p = s.session.principal;
-                let Some(a) = self.store.acl.accounts.get(&p) else {
-                    return Err(Error::Denied);
-                };
-                if s.object.is_some()
-                    || !self.writer(s)
-                    || !mbos_model::password::verify(old.as_bytes(), &a.salt, a.iterations, &a.hash)
-                {
-                    return Err(Error::Denied);
-                }
-                if !mbos_model::password::acceptable(&new) {
-                    return Err(Error::Malformed);
-                }
-                let (salt, iterations, hash) = hashed(&new)?;
-                self.commit(Record {
-                    stamp: None,
-                    principal: p,
-                    change: Change::Password {
-                        principal: p,
-                        salt,
-                        iterations,
-                        hash,
-                    },
-                })?;
-                Ok(Reply::Done)
-            }
+            // Answered by the loop: they wait for a hash (`person`).
+            Request::AddAccount { .. } | Request::ChangePassword { .. } => Err(Error::Malformed),
             Request::Usage => {
                 // How full the shared journal is says how much others store (C2).
                 if s.object.is_some()
@@ -1677,33 +1688,52 @@ impl Service {
         Ok(())
     }
 
-    /// One request on a login channel (ADR-0027): the reply, and the notice for the launcher
-    /// after a successful login.
-    fn login(&mut self, req: LoginRequest) -> (LoginReply, Option<SessionNotice>) {
+    /// The first half of a request on a login channel (ADR-0027).
+    fn login(&mut self, req: LoginRequest) -> Begun<LoginAnswer> {
+        let refuse = |e| Begun::Answer((LoginReply::Failed(e), None));
         if self.failed {
-            return (LoginReply::Failed(Error::Unavailable), None);
+            return refuse(Error::Unavailable);
         }
-        self.why = ("system".into(), Default::default());
         match req {
-            LoginRequest::State => (
+            LoginRequest::State => Begun::Answer((
                 LoginReply::State {
                     accounts: self.store.acl.enforced(),
                 },
                 None,
-            ),
+            )),
+            LoginRequest::FirstAccount { .. } if self.store.acl.enforced() => refuse(Error::Denied),
             LoginRequest::FirstAccount { name, password } => {
-                if self.store.acl.enforced() {
-                    return (LoginReply::Failed(Error::Denied), None);
+                if !mbos_model::acl::valid_person(&name) {
+                    return refuse(Error::Malformed);
                 }
-                if !mbos_model::acl::valid_person(&name)
-                    || !mbos_model::password::acceptable(&password)
-                {
-                    return (LoginReply::Failed(Error::Malformed), None);
+                new_hash(password, |salt| Step::First(name, salt)).map_or_else(refuse, Begun::Hash)
+            }
+            LoginRequest::Login { name, password } => {
+                let wait = self.login_after.saturating_sub(monotonic());
+                if wait > 0 {
+                    return Begun::Answer((refused(wait), None));
                 }
-                let (salt, iterations, hash) = match hashed(&password) {
-                    Ok(h) => h,
-                    Err(e) => return (LoginReply::Failed(e), None),
-                };
+                // The same work whether or not the name exists, so time says nothing.
+                let found = self.store.acl.by_name(&name);
+                let (salt, iterations, hash) = found.map_or(
+                    ([0; 16], mbos_model::password::ITERATIONS, [0; 32]),
+                    |(_, a)| (a.salt, a.iterations, a.hash),
+                );
+                Begun::Hash(Hash {
+                    password,
+                    salt,
+                    iterations,
+                    step: Step::Login(found.map(|f| f.0), found.is_some_and(|f| f.1.enabled), hash),
+                })
+            }
+        }
+    }
+
+    /// The second half: `hash` is what the password given comes to.
+    fn login_hashed(&mut self, step: Step, hash: [u8; 32]) -> LoginAnswer {
+        self.why = ("system".into(), Default::default());
+        match step {
+            Step::First(name, salt) => {
                 let principal = mbos_model::acl::FIRST_PRINCIPAL;
                 let created = self.commit(Record {
                     stamp: None,
@@ -1713,41 +1743,29 @@ impl Service {
                         name,
                         admin: true,
                         salt,
-                        iterations,
+                        iterations: mbos_model::password::ITERATIONS,
                         hash,
                     },
                 });
                 match created {
                     Ok(_) => self.session(principal),
+                    // Another window made it meanwhile.
+                    Err(Error::Malformed) => (LoginReply::Failed(Error::Denied), None),
                     Err(e) => (LoginReply::Failed(e), None),
                 }
             }
-            LoginRequest::Login { name, password } => {
-                let wait = self.login_after.saturating_sub(monotonic());
-                if wait > 0 {
-                    return (refused(wait), None);
-                }
-                // The same work whether or not the name exists, so time says nothing.
-                let found = self
-                    .store
-                    .acl
-                    .by_name(&name)
-                    .map(|(p, a)| (p, a.enabled, a.salt, a.iterations, a.hash));
-                let (salt, iterations, hash) = found
-                    .map_or(([0; 16], mbos_model::password::ITERATIONS, [0; 32]), |f| {
-                        (f.2, f.3, f.4)
-                    });
-                let right =
-                    mbos_model::password::verify(password.as_bytes(), &salt, iterations, &hash);
+            Step::Login(found, enabled, stored) => {
+                let right = mbos_model::password::same(&hash, &stored);
                 match found {
-                    Some((p, true, ..)) if right => self.session(p),
+                    Some(p) if enabled && right => self.session(p),
                     _ => {
-                        let principal = found.map_or(0, |f| f.0);
                         // A full journal still refuses the login; the delay then cannot grow.
                         let _ = self.commit(Record {
                             stamp: None,
                             principal: SYSTEM,
-                            change: Change::LoginFailed { principal },
+                            change: Change::LoginFailed {
+                                principal: found.unwrap_or(0),
+                            },
                         });
                         let delay = self.store.acl.login_delay();
                         self.login_after = monotonic() + delay;
@@ -1755,7 +1773,98 @@ impl Service {
                     }
                 }
             }
+            _ => (LoginReply::Failed(Error::Malformed), None),
         }
+    }
+
+    /// The first half of adding an account or changing one's own password.
+    fn person(&mut self, s: Who, req: Request) -> Result<Hash, Error> {
+        if self.failed {
+            return Err(Error::Unavailable);
+        }
+        let p = s.session.principal;
+        if s.object.is_some() || !self.writer(s) {
+            return Err(Error::Denied);
+        }
+        match req {
+            Request::AddAccount { name, password } => {
+                if !self.store.acl.is_admin(p) {
+                    return Err(Error::Denied);
+                }
+                new_hash(password, |salt| Step::Add(name, salt))
+            }
+            Request::ChangePassword { old, new } => {
+                let a = self.store.acl.accounts.get(&p).ok_or(Error::Denied)?;
+                if self.tries.get(&p).is_some_and(|t| t.1 > monotonic()) {
+                    return Err(Error::Exhausted);
+                }
+                if !mbos_model::password::acceptable(&new) {
+                    return Err(Error::Malformed);
+                }
+                Ok(Hash {
+                    password: old,
+                    salt: a.salt,
+                    iterations: a.iterations,
+                    step: Step::Old(a.hash, new),
+                })
+            }
+            _ => Err(Error::Malformed),
+        }
+    }
+
+    /// The second half; a change of password needs one more hash, of the new one.
+    fn person_hashed(&mut self, s: Who, step: Step, hash: [u8; 32]) -> Begun<Result<Reply, Error>> {
+        // The grant may have ended meanwhile.
+        if self.failed || !self.writer(s) {
+            return Begun::Answer(Err(Error::Denied));
+        }
+        self.why = ("desktop".into(), Default::default());
+        let p = s.session.principal;
+        let iterations = mbos_model::password::ITERATIONS;
+        let change = match step {
+            Step::Old(stored, new) => {
+                if !mbos_model::password::same(&hash, &stored) {
+                    let t = self.tries.entry(p).or_default();
+                    t.0 = t.0.saturating_add(1);
+                    t.1 = monotonic() + mbos_model::acl::delay(t.0);
+                    return Begun::Answer(Err(Error::Denied));
+                }
+                self.tries.remove(&p);
+                return match new_hash(new, Step::New) {
+                    Ok(h) => Begun::Hash(h),
+                    Err(e) => Begun::Answer(Err(e)),
+                };
+            }
+            Step::New(salt) => Change::Password {
+                principal: p,
+                salt,
+                iterations,
+                hash,
+            },
+            Step::Add(name, salt) => Change::Account {
+                principal: self.store.acl.next_principal(),
+                name,
+                admin: false,
+                salt,
+                iterations,
+                hash,
+            },
+            _ => return Begun::Answer(Err(Error::Malformed)),
+        };
+        let reply = match &change {
+            Change::Account { principal, .. } => Reply::Account {
+                principal: *principal,
+            },
+            _ => Reply::Done,
+        };
+        Begun::Answer(
+            self.commit(Record {
+                stamp: None,
+                principal: p,
+                change,
+            })
+            .map(|_| reply),
+        )
     }
 
     /// Records a successful login and the notice for the launcher.
@@ -1923,6 +2032,7 @@ impl Service {
                 principal,
                 write,
                 backup,
+                approve,
             } => {
                 let Some(h) = handles.pop() else { return };
                 let is_channel = h
@@ -1946,11 +2056,13 @@ impl Service {
                         },
                         write,
                         backup,
+                        approve,
                         object: None,
                     },
                     draft: Default::default(),
                     note: None,
                     pending: None,
+                    job: None,
                     login: None,
                 });
             }
@@ -1979,11 +2091,13 @@ impl Service {
                         },
                         write: false,
                         backup: false,
+                        approve: false,
                         object: None,
                     },
                     draft: Default::default(),
                     note: None,
                     pending: None,
+                    job: None,
                     login: Some(Channel::from_handle(notify)),
                 });
             }
@@ -2034,16 +2148,19 @@ fn keep(change: &mut Change, hidden: Properties) {
     }
 }
 
-/// A new password's salt, iteration count and hash; `Unavailable` without randomness.
-fn hashed(password: &str) -> Result<([u8; 16], u32, [u8; 32]), Error> {
+/// The hash a new password needs, with a fresh salt; `Unavailable` without randomness.
+fn new_hash(password: String, step: impl FnOnce([u8; 16]) -> Step) -> Result<Hash, Error> {
+    if !mbos_model::password::acceptable(&password) {
+        return Err(Error::Malformed);
+    }
     let mut salt = [0; 16];
     vibe_rt::random::fill(&mut salt).map_err(|_| Error::Unavailable)?;
-    let iterations = mbos_model::password::ITERATIONS;
-    Ok((
+    Ok(Hash {
+        password,
         salt,
-        iterations,
-        mbos_model::password::derive(password.as_bytes(), &salt, iterations),
-    ))
+        iterations: mbos_model::password::ITERATIONS,
+        step: step(salt),
+    })
 }
 
 /// A refused login, telling how many whole seconds remain before the next is checked.
@@ -2068,6 +2185,35 @@ fn send(c: &mut Conn, bytes: Vec<u8>, mut hs: Vec<Handle>) -> bool {
 
 /// Places kept for login channels.
 const LOGINS: usize = 2;
+
+/// Asks for the hash `h` and leaves `c`'s request `seq` waiting for it.
+fn begin(
+    hasher: &hasher::Hasher,
+    c: &mut Conn,
+    jobs: &mut u64,
+    seq: u32,
+    h: Hash,
+) -> Result<(), Error> {
+    *jobs += 1;
+    hasher
+        .ask(*jobs, &h.password, &h.salt, h.iterations)
+        .map_err(|_| Error::Unavailable)?;
+    c.job = Some(Job {
+        token: *jobs,
+        seq,
+        step: h.step,
+    });
+    Ok(())
+}
+
+/// Answers a login request, telling the launcher of a login first. False when the channel
+/// must be closed.
+fn answer_login(c: &mut Conn, seq: u32, (reply, notice): LoginAnswer) -> bool {
+    if let (Some(n), Some(tell)) = (notice, &c.login) {
+        let _ = tell.write(&n.encode(), &mut Vec::new());
+    }
+    send(c, reply.encode(seq), Vec::new())
+}
 
 /// Whether one more channel of `principal` may be served.
 fn room(conns: &[Conn], principal: u32) -> Result<(), Error> {
@@ -2142,15 +2288,17 @@ fn delegate(
         .map_err(|_| Error::Exhausted)?;
     conns.push(Conn {
         ch: server,
-        // The backup grant is the bound app's alone: never handed on (an Editor that
-        // Documents opens gets plain access).
+        // The backup and approval grants are the bound app's alone: never handed on (an
+        // Editor that Documents opens gets plain access).
         who: Who {
             backup: false,
+            approve: false,
             ..who
         },
         draft: Default::default(),
         note: None,
         pending: None,
+        job: None,
         login: None,
     });
     Ok(h)
@@ -2174,15 +2322,32 @@ fn main() {
             vibe_rt::process::exit(EXIT_NOTHING_TO_SERVE);
         }
     };
+    let hasher = match hasher::Hasher::start() {
+        Ok(h) => h,
+        Err(e) => {
+            println!(
+                "modeld: cannot start the password thread ({:?}); stopping",
+                e
+            );
+            vibe_rt::process::exit(1);
+        }
+    };
+    let mut jobs = 0;
     let mut svc = Service::open(file, store);
     let mut conns: Vec<Conn> = Vec::new();
     let mut items = Vec::new();
     loop {
         items.clear();
         items.push(wait_item(&control, signals::READABLE));
+        items.push(wait_item(&hasher.0, signals::READABLE));
+        // Logins are checked one at a time, whatever window they come from, so that each
+        // failure is counted before the next attempt is looked at.
+        let checking = conns.iter().any(|c| c.login.is_some() && c.job.is_some());
         for c in &conns {
             let wanted = if c.pending.is_some() {
                 signals::WRITABLE
+            } else if c.job.is_some() || (checking && c.login.is_some()) {
+                0
             } else {
                 signals::READABLE
             };
@@ -2195,9 +2360,18 @@ fn main() {
             vibe_rt::process::exit(1);
         }
         let mut closed = Vec::new();
-        for (i, it) in items[1..].iter().enumerate() {
+        for (i, it) in items[FIXED..].iter().enumerate() {
             if let Some((bytes, hs)) = conns[i].pending.take() {
                 if it.observed & signals::PEER_CLOSED != 0 || !send(&mut conns[i], bytes, hs) {
+                    closed.push(i);
+                }
+                continue;
+            }
+            // Not read now: a login may also have begun earlier in this very pass.
+            let checking = conns.iter().any(|c| c.login.is_some() && c.job.is_some());
+            if conns[i].job.is_some() || (checking && conns[i].login.is_some()) {
+                // Without its client there is nobody to answer.
+                if it.observed & signals::PEER_CLOSED != 0 {
                     closed.push(i);
                 }
                 continue;
@@ -2209,18 +2383,25 @@ fn main() {
                     continue;
                 }
                 if conns[i].login.is_some() {
-                    let reply = match LoginRequest::decode(&buf) {
-                        Ok((seq, req)) if hs.is_empty() => {
-                            let (reply, notice) = svc.login(req);
-                            if let (Some(n), Some(tell)) = (notice, &conns[i].login) {
-                                let _ = tell.write(&n.encode(), &mut Vec::new());
-                            }
-                            reply.encode(seq)
-                        }
-                        Ok((seq, _)) => LoginReply::Failed(Error::Malformed).encode(seq),
-                        Err(_) => LoginReply::Failed(Error::Malformed).encode(0),
+                    let (seq, begun) = match LoginRequest::decode(&buf) {
+                        Ok((seq, req)) if hs.is_empty() => (seq, svc.login(req)),
+                        Ok((seq, _)) => (
+                            seq,
+                            Begun::Answer((LoginReply::Failed(Error::Malformed), None)),
+                        ),
+                        Err(_) => (
+                            0,
+                            Begun::Answer((LoginReply::Failed(Error::Malformed), None)),
+                        ),
                     };
-                    if !send(&mut conns[i], reply, Vec::new()) {
+                    let answer = match begun {
+                        Begun::Hash(h) => match begin(&hasher, &mut conns[i], &mut jobs, seq, h) {
+                            Ok(()) => continue,
+                            Err(e) => (LoginReply::Failed(e), None),
+                        },
+                        Begun::Answer(a) => a,
+                    };
+                    if !answer_login(&mut conns[i], seq, answer) {
                         closed.push(i);
                     }
                     continue;
@@ -2245,6 +2426,31 @@ fn main() {
                         Err(e) => (Reply::Failed(e).encode(seq), Vec::new()),
                     };
                     if !send(&mut conns[i], bytes, out) {
+                        closed.push(i);
+                    }
+                    continue;
+                }
+                if let Ok((
+                    seq,
+                    req @ (Request::AddAccount { .. } | Request::ChangePassword { .. }),
+                )) = Request::decode(&buf)
+                    && hs.is_empty()
+                {
+                    conns[i].draft = Default::default();
+                    conns[i].note = None;
+                    // One at a time for each person: guesses are counted one by one.
+                    let busy = conns.iter().any(|c| {
+                        c.job.is_some() && c.who.session.principal == who.session.principal
+                    });
+                    let begun = if busy {
+                        Err(Error::Exhausted)
+                    } else {
+                        svc.person(who, req)
+                            .and_then(|h| begin(&hasher, &mut conns[i], &mut jobs, seq, h))
+                    };
+                    if let Err(e) = begun
+                        && !send(&mut conns[i], Reply::Failed(e).encode(seq), Vec::new())
+                    {
                         closed.push(i);
                     }
                     continue;
@@ -2306,7 +2512,40 @@ fn main() {
         for i in closed.into_iter().rev() {
             conns.remove(i);
         }
-        // Last: a bind or revocation changes `conns`, which `items[1..]` indexes above.
+        if items[1].observed & signals::PEER_CLOSED != 0 {
+            println!("modeld: the password thread ended; stopping");
+            vibe_rt::process::exit(1);
+        }
+        while let Some((token, hash)) = hasher.done() {
+            // The client may have gone meanwhile.
+            let Some(i) = conns
+                .iter()
+                .position(|c| c.job.as_ref().is_some_and(|j| j.token == token))
+            else {
+                continue;
+            };
+            let Some(Job { seq, step, .. }) = conns[i].job.take() else {
+                continue;
+            };
+            let kept = if conns[i].login.is_some() {
+                let answer = svc.login_hashed(step, hash);
+                answer_login(&mut conns[i], seq, answer)
+            } else {
+                let reply = match svc.person_hashed(conns[i].who, step, hash) {
+                    Begun::Hash(h) => match begin(&hasher, &mut conns[i], &mut jobs, seq, h) {
+                        Ok(()) => continue,
+                        Err(e) => Err(e),
+                    },
+                    Begun::Answer(a) => a,
+                };
+                let reply = reply.unwrap_or_else(Reply::Failed);
+                send(&mut conns[i], reply.encode(seq), Vec::new())
+            };
+            if !kept {
+                conns.remove(i);
+            }
+        }
+        // Last: a bind or revocation changes `conns`, which `items[FIXED..]` indexes above.
         let mut buf = Vec::new();
         let mut hs = Vec::new();
         if items[0].observed & signals::READABLE != 0 && control.read(&mut buf, &mut hs).is_ok() {

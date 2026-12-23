@@ -53,9 +53,9 @@ fn governed(a: &mut Client, name: &str) -> Option<u64> {
 }
 
 pub fn proposals(t: &mut T, ctl: &Control) {
-    let mut a = Client::from_handle(ctl.bind(ANNA, true).unwrap());
-    let mut b = Client::from_handle(ctl.bind(BRUNO, true).unwrap());
-    let mut c = Client::from_handle(ctl.bind(CARLA, true).unwrap());
+    let mut a = Client::from_handle(ctl.bind_approver(ANNA).unwrap());
+    let mut b = Client::from_handle(ctl.bind_approver(BRUNO).unwrap());
+    let mut c = Client::from_handle(ctl.bind_approver(CARLA).unwrap());
     let Some(id) = governed(&mut a, "Capitolato") else {
         return t.check(false, "proposals: the document is made");
     };
@@ -423,8 +423,8 @@ fn draft(n: u64) -> Draft {
 }
 
 pub fn hammer(ctl: &Control) {
-    let mut a = Client::from_handle(ctl.bind(ANNA, true).unwrap());
-    let mut b = Client::from_handle(ctl.bind(BRUNO, true).unwrap());
+    let mut a = Client::from_handle(ctl.bind_approver(ANNA).unwrap());
+    let mut b = Client::from_handle(ctl.bind_approver(BRUNO).unwrap());
     let Some(id) = governed(&mut a, CUT) else {
         println!("MBOS MODEL PROPOSALS-HAMMER FAIL: no document");
         return;
@@ -442,7 +442,7 @@ pub fn hammer(ctl: &Control) {
 }
 
 pub fn verify(t: &mut T, ctl: &Control) {
-    let mut a = Client::from_handle(ctl.bind(ANNA, true).unwrap());
+    let mut a = Client::from_handle(ctl.bind_approver(ANNA).unwrap());
     let found = match a.call(&Request::List) {
         Ok(Reply::Listing(v)) => v.into_iter().find(|e| e.name.starts_with(CUT)),
         _ => None,

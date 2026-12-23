@@ -49,21 +49,34 @@ impl Control {
     /// A new client channel bound to `principal` (read, plus write if `write`); returns the
     /// end to hand to the app.
     pub fn bind(&self, principal: u32, write: bool) -> Result<Handle> {
-        self.bind_with(principal, write, false)
+        self.bind_with(principal, write, false, false)
     }
 
     /// As [`Control::bind`] with write access and the backup grant (whole-journal backup
     /// and restore).
     pub fn bind_backup(&self, principal: u32) -> Result<Handle> {
-        self.bind_with(principal, true, true)
+        self.bind_with(principal, true, true, false)
     }
 
-    fn bind_with(&self, principal: u32, write: bool, backup: bool) -> Result<Handle> {
+    /// As [`Control::bind`] with write access and the right to decide other persons'
+    /// proposals (ADR-0031): for the launcher's own Approvals only.
+    pub fn bind_approver(&self, principal: u32) -> Result<Handle> {
+        self.bind_with(principal, true, false, true)
+    }
+
+    fn bind_with(
+        &self,
+        principal: u32,
+        write: bool,
+        backup: bool,
+        approve: bool,
+    ) -> Result<Handle> {
         let (client, server) = Channel::create()?;
         let msg = Ctl::Bind {
             principal,
             write,
             backup,
+            approve,
         }
         .encode();
         self.0.write(&msg, &mut alloc::vec![server.into_handle()])?;
@@ -596,7 +609,7 @@ impl Client {
         }
     }
 
-    /// `(person, name, administrator)` of each enabled account.
+    /// `(person, name, administrator)` of each enabled account (broad write channels only).
     pub fn accounts(&mut self) -> core::result::Result<Vec<(u32, String, bool)>, Failure> {
         match self.call(&Request::Accounts)? {
             Reply::Accounts(v) => Ok(v),
@@ -723,7 +736,7 @@ impl Client {
     }
 
     /// Approves proposal `number` of `id` exactly as reviewed (`digest`): `Conflict` after
-    /// any other change.
+    /// any other change. Only on the channel the launcher binds for Approvals (ADR-0031).
     pub fn approve(
         &mut self,
         id: u64,

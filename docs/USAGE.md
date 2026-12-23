@@ -23,8 +23,9 @@ from the launcher edits files only until someone logs in); on a disk without acc
 1 to 32 bytes, a password of 8 to 128 bytes, typed twice). The documents already on the
 disk become that person's. The app opens once someone has logged in. **People** (launcher)
 lists the accounts, lets the administrator add a person, and changes your own password
-(the current one is needed). **Log out** (launcher) closes every window and shows the Log in
-window for the next person. Documents are private: another person, the administrator too,
+(the current one is needed). After 5 wrong current passwords it makes you wait, like logging in. **Log out** (launcher)
+closes every window, ends every program started in the session, also those left running in a
+terminal, and shows the Log in window for the next person. Documents are private: another person, the administrator too,
 does not see them in the list, in search, in links (a link to a document you cannot read is
 left out of Details, and kept when you edit the fields) or in Thread. To share, select a
 document of yours and press the person button in the header: pick the person, then **Can
@@ -54,8 +55,11 @@ live links. **Approve** (Ctrl+Enter) applies exactly that, all of it, as one rev
 **Refuse** (Ctrl+D) drops it; one's own is **Withdrawn**. If anything changed after it was
 shown the approval is refused and the proposal is shown again. If the change touches something
 that is not shared with the approver, Approvals says so and it cannot be approved by them.
+Only Approvals can decide: no other program can, even one that can write your documents
+([ADR-0031](adr/0031-arm64-session-and-approval-hardening.md)).
 Proposals survive logging out and restarting. **Stop requiring approval** (Ctrl+P, the owner)
-is itself a proposal another person approves (unless no one else can edit it any more).
+is itself a proposal another person approves (unless no one else can edit it any more, and
+not because you disabled their account).
 Share is also Ctrl+U. Not private: files in Home (`/data/home`), and the disk image itself
 (not encrypted). Tests: `python3 arm64/model-test.py "$STAGE"` phases `persons`, `governance`,
 `proposals` (hostile clients) and three power cuts during approvals; the desktop e2e

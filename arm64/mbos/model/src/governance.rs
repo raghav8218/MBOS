@@ -154,6 +154,12 @@ pub enum Candidate {
         rev: u64,
         baseline: u64,
     },
+    /// Not a change: `message` sent to `to`, about the object as it is (ADR-0033). Only an
+    /// agent proposes it.
+    Effect {
+        to: String,
+        message: String,
+    },
 }
 
 impl Candidate {
@@ -169,6 +175,9 @@ impl Candidate {
             Candidate::Restore { rev, baseline } => {
                 w.u8(2).u64(*rev).u64(*baseline);
             }
+            Candidate::Effect { to, message } => {
+                w.u8(3).str(to).str(message);
+            }
         }
     }
 
@@ -179,6 +188,10 @@ impl Candidate {
             2 => Candidate::Restore {
                 rev: r.u64()?,
                 baseline: r.u64()?,
+            },
+            3 => Candidate::Effect {
+                to: r.str(MAX_NAME)?,
+                message: r.str(crate::agent::MAX_MESSAGE)?,
             },
             _ => return Err(Error::Malformed),
         })
@@ -203,6 +216,10 @@ pub struct Proposal {
     pub base: u64,
     pub candidate: Candidate,
     pub reason: String,
+    /// The agent that made it for `by` (0: the person did), and how many documents it was
+    /// shown to affect.
+    pub agent: u32,
+    pub affects: u32,
 }
 
 #[derive(Clone, Default, Debug, PartialEq, Eq)]
@@ -235,7 +252,7 @@ impl Governance {
     pub fn edit_of(&self, id: u64, by: u32) -> Option<&Proposal> {
         self.pending
             .values()
-            .find(|p| p.id == id && p.by == by && p.candidate != Candidate::End)
+            .find(|p| p.id == id && p.by == by && p.agent == 0 && p.candidate != Candidate::End)
     }
 
     /// Adds a proposal; returns its number on its object.
@@ -258,14 +275,16 @@ impl Governance {
             base,
             candidate,
             reason,
+            agent: 0,
+            affects: 0,
         };
         self.pending.insert(self.last, p);
         number
     }
 
-    /// Drops the proposals on `id` that `keep` refuses.
-    pub(crate) fn drop_on(&mut self, id: u64, keep: impl Fn(&Proposal) -> bool) {
-        self.pending.retain(|_, p| p.id != id || keep(p));
+    /// The last proposal added.
+    pub(crate) fn newest(&mut self) -> Option<&mut Proposal> {
+        self.pending.get_mut(&self.last)
     }
 }
 

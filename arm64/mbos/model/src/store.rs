@@ -11,6 +11,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::acl::{self, Account, Acl};
+use crate::agent::{self, Agent, Effect, State, Step, What};
 use crate::baseline::{self, Baseline};
 use crate::bundle::{self, Origin, Past};
 use crate::codec::{Reader, Writer};
@@ -219,6 +220,34 @@ pub enum Change {
         baseline: u64,
         objects: Vec<(u64, u64)>,
     },
+    /// A person's new agent, numbered in order, with what it may read and propose (ADR-0033).
+    Agent {
+        agent: u32,
+        name: String,
+        objects: Vec<(u64, bool)>,
+    },
+    /// Its person ends the grant; what it proposed and still waits is withdrawn.
+    AgentEnd {
+        agent: u32,
+    },
+    /// `agent`'s proposal, for its person: a change of any parts of `id`, governed or not, or
+    /// an effect. `seen` is the digest of what it previewed, which affects `affects` documents
+    /// it could see. It takes the place of its waiting change of the same object.
+    AgentPropose {
+        agent: u32,
+        id: u64,
+        base: u64,
+        candidate: Candidate,
+        reason: String,
+        seen: [u8; 32],
+        affects: u32,
+    },
+    /// The approved effect of `proposal` was carried out (`done`), or its document had
+    /// changed and it never will be.
+    Outcome {
+        proposal: u64,
+        done: bool,
+    },
     /// This installation's random identity, recorded once by [`crate::SYSTEM`] (ADR-0032).
     Instance {
         id: [u8; 16],
@@ -378,6 +407,10 @@ const PROPOSE_OBJECT: u8 = 22;
 const INSTANCE: u8 = 23;
 const IMPORT_PART: u8 = 24;
 const IMPORT: u8 = 25;
+const AGENT: u8 = 26;
+const AGENT_END: u8 = 27;
+const AGENT_PROPOSE: u8 = 28;
+const OUTCOME: u8 = 29;
 
 /// `(object, number)` pairs, as baselines and their restores carry them.
 pub(crate) fn encode_pairs(pairs: &[(u64, u64)], w: &mut Writer) {
@@ -562,6 +595,36 @@ impl Record {
             Change::Instance { id } => w.u8(INSTANCE).bytes(id),
             Change::ImportPart { offset, data } => w.u8(IMPORT_PART).u64(*offset).bytes(data),
             Change::Import { digest } => w.u8(IMPORT).bytes(digest),
+            Change::Agent {
+                agent,
+                name,
+                objects,
+            } => {
+                w.u8(AGENT).u32(*agent).str(name);
+                agent::encode_grants(objects, &mut w);
+                &mut w
+            }
+            Change::AgentEnd { agent } => w.u8(AGENT_END).u32(*agent),
+            Change::AgentPropose {
+                agent,
+                id,
+                base,
+                candidate,
+                reason,
+                seen,
+                affects,
+            } => {
+                w.u8(AGENT_PROPOSE)
+                    .u32(*agent)
+                    .u64(*id)
+                    .u64(*base)
+                    .str(reason)
+                    .bytes(seen)
+                    .u32(*affects);
+                candidate.encode(&mut w);
+                &mut w
+            }
+            Change::Outcome { proposal, done } => w.u8(OUTCOME).u64(*proposal).u8(*done as u8),
         };
         w.0
     }
@@ -706,6 +769,25 @@ impl Record {
             IMPORT => Change::Import {
                 digest: array(r.bytes(32)?)?,
             },
+            AGENT => Change::Agent {
+                agent: r.u32()?,
+                name: r.str(MAX_NAME)?,
+                objects: agent::decode_grants(&mut r)?,
+            },
+            AGENT_END => Change::AgentEnd { agent: r.u32()? },
+            AGENT_PROPOSE => Change::AgentPropose {
+                agent: r.u32()?,
+                id: r.u64()?,
+                base: r.u64()?,
+                reason: r.str(MAX_NAME)?,
+                seen: array(r.bytes(32)?)?,
+                affects: r.u32()?,
+                candidate: Candidate::decode(&mut r)?,
+            },
+            OUTCOME => Change::Outcome {
+                proposal: r.u64()?,
+                done: flag(r.u8()?)?,
+            },
             _ => return Err(Error::Malformed),
         };
         r.end()?;
@@ -722,6 +804,8 @@ pub struct Approval {
     pub approver: u32,
     pub reason: String,
     pub baseline: [u8; 32],
+    /// The agent that proposed it for the revision's principal (0: the person did).
+    pub agent: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -918,6 +1002,11 @@ pub struct Store {
     pub governance: Governance,
     /// Named baselines (ADR-0029), by their random identity.
     pub baselines: BTreeMap<u64, Baseline>,
+    /// Grants to agents, their approved effects by proposal, and every step of the
+    /// proposals of each object (ADR-0033).
+    pub agents: BTreeMap<u32, Agent>,
+    pub effects: BTreeMap<u64, Effect>,
+    pub audit: BTreeMap<u64, Vec<Step>>,
     pub objects: BTreeMap<u64, Object>,
     /// This installation's random identity (ADR-0032); copied with its journal.
     pub instance: Option<[u8; 16]>,
@@ -1134,6 +1223,10 @@ impl Store {
             | Change::Propose { .. }
             | Change::ProposeObject { .. }
             | Change::Decide { .. } => self.check_governance(rec.principal, &rec.change)?,
+            Change::Agent { .. }
+            | Change::AgentEnd { .. }
+            | Change::AgentPropose { .. }
+            | Change::Outcome { .. } => self.check_agent(rec.principal, &rec.change)?,
             Change::Baseline { .. } | Change::RestoreBaseline { .. } => {
                 self.check_baseline(rec.principal, &rec.change)?
             }
@@ -1261,6 +1354,13 @@ impl Store {
         let o = self.get(id).ok_or(Error::NotFound)?;
         let d = match candidate {
             Candidate::End => return Ok(()),
+            Candidate::Effect { to, message } => {
+                return if agent::valid(to, message) {
+                    Ok(())
+                } else {
+                    Err(Error::Malformed)
+                };
+            }
             Candidate::Restore { rev, .. } => {
                 let source = o.at(*rev).ok_or(Error::NotFound)?;
                 return if o.can_repeat(source) {
@@ -1310,7 +1410,7 @@ impl Store {
         let (mut name, mut collection, mut trashed) =
             (o.name.clone(), o.collection.clone(), o.trashed);
         let revision = match candidate {
-            Candidate::End => old.again(by, stamp),
+            Candidate::End | Candidate::Effect { .. } => old.again(by, stamp),
             Candidate::Restore { rev, baseline } => {
                 trashed = false;
                 Revision {
@@ -1421,6 +1521,119 @@ impl Store {
         Ok(())
     }
 
+    /// The checks of the agent records (ADR-0033).
+    fn check_agent(&self, by: u32, change: &Change) -> Result<(), Error> {
+        match change {
+            Change::Agent {
+                agent,
+                name,
+                objects,
+            } => self.check_grant(by, *agent, name, objects)?,
+            Change::AgentEnd { agent } => {
+                let mine = self.agents.get(agent).filter(|a| a.by == by);
+                if mine.ok_or(Error::Denied)?.ended {
+                    return Err(Error::Malformed);
+                }
+            }
+            Change::AgentPropose {
+                agent,
+                id,
+                base,
+                candidate,
+                reason,
+                ..
+            } => {
+                let for_whom = self.agents.get(agent).map(|a| a.by);
+                if for_whom != Some(by) || !self.agent_can(*agent, *id, true) {
+                    return Err(Error::Denied);
+                }
+                if !(reason.is_empty() || valid_name(reason)) {
+                    return Err(Error::Malformed);
+                }
+                if *base != self.get(*id).ok_or(Error::NotFound)?.revision() {
+                    return Err(Error::Conflict);
+                }
+                match candidate {
+                    Candidate::Edit(_) | Candidate::Effect { .. } => {
+                        self.check_candidate(*id, candidate)?
+                    }
+                    _ => return Err(Error::Malformed),
+                }
+                let g = &self.governance;
+                let freed = self.replaced(*agent, *id, candidate).is_some() as usize;
+                let waiting = g.pending.values().filter(|p| p.agent == *agent).count();
+                if waiting - freed >= agent::MAX_WAITING
+                    || g.pending.len() - freed >= governance::MAX_PENDING
+                {
+                    return Err(Error::Exhausted);
+                }
+            }
+            Change::Outcome { proposal, done } => {
+                let e = self.effects.get(proposal).ok_or(Error::NotFound)?;
+                if !self.allowed(by, e.id, true) {
+                    return Err(Error::Denied);
+                }
+                let stale = self.get(e.id).is_none_or(|o| o.revision() != e.base);
+                if e.state != State::Approved || (!done && !stale) {
+                    return Err(Error::Malformed);
+                }
+            }
+            _ => unreachable!("only agent records"),
+        }
+        Ok(())
+    }
+
+    /// The waiting proposal that `candidate` of `agent` takes the place of.
+    fn replaced(&self, agent: u32, id: u64, candidate: &Candidate) -> Option<u64> {
+        let effect = |c: &Candidate| matches!(c, Candidate::Effect { .. });
+        let mut all = self.governance.pending.iter();
+        all.find(|(_, p)| {
+            p.agent == agent && p.id == id && !effect(candidate) && !effect(&p.candidate)
+        })
+        .map(|(n, _)| *n)
+    }
+
+    /// Whether `by` may decide `p`: another person who may change the object; or, for what
+    /// their own agent proposes where no approval by another is required, they themselves.
+    pub fn decides(&self, by: u32, p: &governance::Proposal) -> bool {
+        self.acl.accounts.get(&by).is_some_and(|a| a.enabled)
+            && self.can(by, p.id, true)
+            && (by != p.by || (p.agent != 0 && !self.governance.is_governed(p.id)))
+    }
+
+    /// Records `by`'s proposal, in place of their waiting change of the object; returns its
+    /// number there.
+    pub(crate) fn propose(
+        &mut self,
+        by: u32,
+        id: u64,
+        base: u64,
+        candidate: Candidate,
+        reason: String,
+        time: u64,
+    ) -> u64 {
+        if candidate != Candidate::End {
+            let old = self.governance.edit_of(id, by).map(|p| p.number);
+            if let Some((n, _)) = old.and_then(|n| self.governance.find(id, n)) {
+                self.close(n, What::Withdrawn, by, time);
+            }
+        }
+        let why = reason.clone();
+        let number = self.governance.add(id, by, base, candidate, reason);
+        self.step(
+            id,
+            Step {
+                time,
+                number,
+                what: What::Proposed,
+                who: by,
+                agent: 0,
+                reason: why,
+            },
+        );
+        number
+    }
+
     /// The checks of the governance records (ADR-0028); `by` is the record's principal.
     fn check_governance(&self, by: u32, change: &Change) -> Result<(), Error> {
         let g = &self.governance;
@@ -1468,7 +1681,9 @@ impl Store {
                 reason,
                 joins,
             } => {
-                if (*base == 0) != (*candidate == Candidate::End) {
+                if (*base == 0) != (*candidate == Candidate::End)
+                    || matches!(candidate, Candidate::Effect { .. })
+                {
                     return Err(Error::Malformed);
                 }
                 let edits = *candidate != Candidate::End;
@@ -1491,7 +1706,7 @@ impl Store {
                 proposal, approve, ..
             } => {
                 let p = g.pending.get(proposal).ok_or(Error::NotFound)?;
-                let approver = by != p.by && writer(p.id);
+                let approver = self.decides(by, p);
                 if *approve {
                     // The proposer must still be allowed to make the change.
                     let proposer = self.acl.accounts.get(&p.by).is_some_and(|a| a.enabled)
@@ -1560,7 +1775,11 @@ impl Store {
             return Err(Error::Conflict);
         }
         let freed = (replaces && g.edit_of(id, by).is_some()) as usize;
-        let mine = g.pending.values().filter(|p| p.by == by).count();
+        let mine = g
+            .pending
+            .values()
+            .filter(|p| p.by == by && p.agent == 0)
+            .count();
         if mine - freed >= governance::MAX_PER_PERSON
             || g.pending.len() - freed >= governance::MAX_PENDING
         {
@@ -1689,6 +1908,9 @@ impl Store {
             } => {
                 let p = self.governance.pending.get(proposal);
                 match p.filter(|p| p.candidate != Candidate::End) {
+                    Some(p) if matches!(p.candidate, Candidate::Effect { .. }) => {
+                        512 + p.candidate.size()
+                    }
                     Some(p) => {
                         let made = self.outcome(p.id, &p.candidate, p.by, None)?;
                         let r = made.latest();
@@ -1710,7 +1932,10 @@ impl Store {
                 }
                 n
             }
-            Change::Instance { .. } | Change::ImportPart { .. } => 0,
+            Change::Instance { .. } | Change::ImportPart { .. } | Change::AgentEnd { .. } => 0,
+            Change::Agent { objects, .. } => 256 + MAX_NAME + 32 * objects.len(),
+            Change::AgentPropose { candidate, .. } => 512 + MAX_NAME + candidate.size(),
+            Change::Outcome { .. } => 128,
             Change::Import { digest } => {
                 let by = self.staged.as_ref().map_or(0, |s| s.0);
                 self.staged_plan(by, digest)?.1.cost
@@ -1749,7 +1974,26 @@ impl Store {
             return Ok((0, 0));
         }
         self.staged = None;
-        Ok(match rec.change {
+        let time = stamp.as_ref().map_or(0, |t| t.time);
+        let direct = direct_target(&rec.change);
+        let done = self.make(principal, stamp, rec.change)?;
+        // A change made directly leaves what agents proposed before it behind.
+        if let Some(id) = direct {
+            self.drop_stale(id, principal, time);
+        }
+        Ok(done)
+    }
+
+    /// Makes a checked change.
+    fn make(
+        &mut self,
+        principal: u32,
+        stamp: Option<Stamp>,
+        change: Change,
+    ) -> Result<(u64, u64), Error> {
+        let by = principal;
+        let time = stamp.as_ref().map_or(0, |t| t.time);
+        Ok(match change {
             Change::Create { id, name, text } => {
                 let first = Revision {
                     text: Rc::new(text),
@@ -1798,6 +2042,7 @@ impl Store {
                         approver,
                         reason,
                         baseline,
+                        agent: 0,
                     }),
                     text: old.share(text),
                     data: None,
@@ -1913,7 +2158,6 @@ impl Store {
                 (0, 0)
             }
             Change::Disable { principal } => {
-                let by = rec.principal;
                 if let Some(a) = self.acl.accounts.get_mut(&principal) {
                     a.enabled = false;
                     a.disabled_by = Some(by);
@@ -1943,7 +2187,7 @@ impl Store {
                     self.governance.governed.insert(id);
                 } else {
                     self.governance.governed.remove(&id);
-                    self.governance.drop_on(id, |_| false);
+                    self.withdraw_persons(id, by, time);
                 }
                 (id, 0)
             }
@@ -1961,10 +2205,22 @@ impl Store {
                         ..Draft::default()
                     })
                 };
-                (
+                // Before ADR-0030 a new proposal did not take the place of another.
+                let number = self
+                    .governance
+                    .add(id, principal, base, candidate, reason.clone());
+                self.step(
                     id,
-                    self.governance.add(id, principal, base, candidate, reason),
-                )
+                    Step {
+                        time,
+                        number,
+                        what: What::Proposed,
+                        who: principal,
+                        agent: 0,
+                        reason,
+                    },
+                );
+                (id, number)
             }
             Change::ProposeObject {
                 id,
@@ -1979,11 +2235,10 @@ impl Store {
                         reason = why;
                     }
                 }
-                let g = &mut self.governance;
-                if candidate != Candidate::End {
-                    g.drop_on(id, |p| p.by != principal || p.candidate == Candidate::End);
-                }
-                (id, g.add(id, principal, base, candidate, reason))
+                (
+                    id,
+                    self.propose(principal, id, base, candidate, reason, time),
+                )
             }
             Change::Decide {
                 proposal,
@@ -1993,23 +2248,45 @@ impl Store {
                 let p = self
                     .governance
                     .pending
-                    .remove(&proposal)
-                    .ok_or(Error::NotFound)?;
+                    .get(&proposal)
+                    .ok_or(Error::NotFound)?
+                    .clone();
+                let what = match approve {
+                    true => What::Approved,
+                    false if by == p.by && p.agent == 0 => What::Withdrawn,
+                    false => What::Refused,
+                };
+                self.close(proposal, what, by, time);
                 if !approve {
                     return Ok((p.id, 0));
                 }
                 if p.candidate == Candidate::End {
                     self.governance.governed.remove(&p.id);
-                    self.governance.drop_on(p.id, |_| false);
+                    self.withdraw_persons(p.id, by, time);
                     return Ok((p.id, 0));
                 }
-                let time = stamp.as_ref().map_or(0, |t| t.time);
+                if let Candidate::Effect { to, message } = p.candidate {
+                    let effect = Effect {
+                        id: p.id,
+                        base: p.base,
+                        number: p.number,
+                        by: p.by,
+                        agent: p.agent,
+                        approver: by,
+                        to,
+                        message,
+                        state: State::Approved,
+                    };
+                    self.effects.insert(proposal, effect);
+                    return Ok((p.id, 0));
+                }
                 let mut made = self.outcome(p.id, &p.candidate, p.by, stamp)?;
                 let mut revision = made.revisions.remove(0);
                 revision.approval = Some(Approval {
                     approver: principal,
                     reason: p.reason,
                     baseline,
+                    agent: p.agent,
                 });
                 let o = self.objects.get_mut(&p.id).ok_or(Error::NotFound)?;
                 if made.name != o.name {
@@ -2019,9 +2296,80 @@ impl Store {
                 o.revisions.push(revision);
                 let rev = o.revision();
                 // Proposals on the replaced revision can no longer apply.
-                self.governance
-                    .drop_on(p.id, |q| q.candidate == Candidate::End);
+                self.drop_stale(p.id, by, time);
                 (p.id, rev)
+            }
+            Change::Agent {
+                agent,
+                name,
+                objects,
+            } => {
+                let grant = Agent {
+                    by,
+                    name,
+                    objects: objects.into_iter().collect(),
+                    ended: false,
+                };
+                self.agents.insert(agent, grant);
+                (0, agent as u64)
+            }
+            Change::AgentEnd { agent } => {
+                if let Some(a) = self.agents.get_mut(&agent) {
+                    a.ended = true;
+                }
+                let waiting = self.governance.pending.iter();
+                let its = waiting.filter(|(_, p)| p.agent == agent);
+                for n in its.map(|(n, _)| *n).collect::<Vec<_>>() {
+                    self.close(n, What::Withdrawn, by, time);
+                }
+                (0, 0)
+            }
+            Change::AgentPropose {
+                agent,
+                id,
+                base,
+                candidate,
+                reason,
+                affects,
+                ..
+            } => {
+                if let Some(old) = self.replaced(agent, id, &candidate) {
+                    self.close(old, What::Withdrawn, by, time);
+                }
+                let why = reason.clone();
+                let number = self.governance.add(id, by, base, candidate, reason);
+                if let Some(p) = self.governance.newest() {
+                    (p.agent, p.affects) = (agent, affects);
+                }
+                self.step(
+                    id,
+                    Step {
+                        time,
+                        number,
+                        what: What::Proposed,
+                        who: by,
+                        agent,
+                        reason: why,
+                    },
+                );
+                (id, number)
+            }
+            Change::Outcome { proposal, done } => {
+                let e = self.effects.get_mut(&proposal).ok_or(Error::NotFound)?;
+                e.state = if done { State::Done } else { State::Stale };
+                let (id, number, agent) = (e.id, e.number, e.agent);
+                self.step(
+                    id,
+                    Step {
+                        time,
+                        number,
+                        what: if done { What::Done } else { What::Stale },
+                        who: by,
+                        agent,
+                        reason: String::new(),
+                    },
+                );
+                (id, 0)
             }
             Change::Baseline {
                 id,
@@ -2034,8 +2382,8 @@ impl Store {
                 (0, id)
             }
             Change::RestoreBaseline { baseline, objects } => {
-                let b = self.baselines.get(&baseline).ok_or(Error::Denied)?;
                 for (id, _) in objects {
+                    let b = self.baselines.get(&baseline).ok_or(Error::Denied)?;
                     let from = b.objects.get(&id).ok_or(Error::Denied)?.rev;
                     let o = self.objects.get_mut(&id).ok_or(Error::NotFound)?;
                     let source = o.at(from).ok_or(Error::NotFound)?;
@@ -2046,6 +2394,7 @@ impl Store {
                     };
                     o.revisions.push(revision);
                     o.trashed = false;
+                    self.drop_stale(id, principal, time);
                 }
                 (0, baseline)
             }

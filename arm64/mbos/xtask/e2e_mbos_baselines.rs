@@ -130,12 +130,11 @@ pub fn check_journal(rp: &mbos_model::journal::Replay, r: &mut Report) {
         .store
         .objects
         .iter()
-        .filter(|(_, o)| o.latest().baseline == id)
+        .filter_map(|(n, o)| Some((n, o, o.revisions.iter().find(|x| x.baseline == id)?)))
         .collect();
     r.check(
         restored.len() == 2
-            && restored.iter().all(|(o, v)| {
-                let l = v.latest();
+            && restored.iter().all(|(o, v, l)| {
                 l.restored_from == b.objects[o].rev
                     && v.at(l.restored_from).is_some_and(|x| x.text == l.text)
                     && l.stamp.as_ref().map(|t| t.source.as_str())

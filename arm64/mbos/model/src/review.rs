@@ -9,9 +9,10 @@ use alloc::{format, string::String, vec::Vec};
 
 use vibe_text::diff::{Change, diff_lines};
 
+use crate::agent::What;
 use crate::baseline::Part;
 use crate::bundle::{Verdict, Why};
-use crate::proto::{Pending, PlanItem, Review};
+use crate::proto::{AuditLine, Pending, PlanItem, Review};
 use crate::schema::Schema;
 use crate::semantic::{Properties, Reference, Value};
 use vibe_crypto::hash::{Hash, Sha256};
@@ -264,6 +265,38 @@ pub fn import(items: &[PlanItem]) -> String {
     out
 }
 
+/// The steps of proposals, one a line, for a person to read. `when` writes a time.
+pub fn audit(lines: &[AuditLine], when: &dyn Fn(u64) -> String) -> String {
+    let mut out = String::new();
+    for l in lines {
+        let did = match l.what {
+            What::Proposed => "proposed by",
+            What::Approved => "approved by",
+            What::Refused => "refused by",
+            What::Withdrawn => "withdrawn by",
+            What::Stale => "out of date after a change by",
+            What::Done => "carried out by",
+        };
+        let agent = match (l.what, l.agent.is_empty()) {
+            (_, true) => String::new(),
+            (What::Proposed, _) => format!(" through the agent {}", quoted(&l.agent)),
+            _ => format!(" (agent {})", quoted(&l.agent)),
+        };
+        let reason = match l.reason.is_empty() {
+            true => String::new(),
+            false => format!(": {}", visible(&l.reason)),
+        };
+        out.push_str(&format!(
+            "{} \u{b7} {} proposal {} {did} {}{agent}{reason}\n",
+            when(l.time),
+            quoted(&l.object),
+            l.number,
+            visible(&l.who),
+        ));
+    }
+    out
+}
+
 /// Which of the proposals `waiting` is the one that was `shown` (object, number). When it is
 /// gone, decided or replaced by its proposer, none is: the next one in its place would be
 /// decided on, by a second click or key, without having been read.
@@ -297,6 +330,27 @@ pub fn proposal(
         out.push_str(&s);
         out.push('\n');
     };
+    if !r.agent.is_empty() {
+        let mut by = format!("Proposed by the agent {}.", quoted(&r.agent));
+        if r.effect.is_none() {
+            by.push_str(&match r.affects {
+                0 => " Of what follows from it, the agent could see nothing.".into(),
+                1 => " Of what follows from it, the agent could see 1 document.".into(),
+                n => format!(" Of what follows from it, the agent could see {n} documents."),
+            });
+        }
+        say(by);
+    }
+    if let Some((to, message)) = &r.effect {
+        say(format!("Send to {}, outside this system:", quoted(to)));
+        say(String::new());
+        message
+            .lines()
+            .for_each(|l| say(format!("  {}", visible(l))));
+        say(String::new());
+        say("The document itself does not change. If it changes first, nothing is sent.".into());
+        return out;
+    }
     if r.base == 0 {
         say("Stop requiring approval: changes are saved directly again.".into());
         return out;
@@ -533,6 +587,70 @@ mod tests {
     }
 
     #[test]
+    fn the_audit_names_person_and_agent_and_hides_nothing_unseen() {
+        let line = |what, agent: &str, reason: &str| AuditLine {
+            at: 1,
+            time: 5,
+            id: 2,
+            object: "Do\u{202e}c".into(),
+            number: 3,
+            what,
+            who: "Anna".into(),
+            agent: agent.into(),
+            reason: reason.into(),
+        };
+        let lines = [
+            line(What::Approved, "", ""),
+            line(What::Proposed, "Scribe", "why"),
+            line(What::Refused, "Scribe", ""),
+        ];
+        let doc = "T5 \u{b7} \u{201c}Do<U+202E>c\u{201d} proposal 3";
+        assert_eq!(
+            audit(&lines, &|t| format!("T{t}")),
+            format!(
+                "{doc} approved by Anna\n\
+                 {doc} proposed by Anna through the agent \u{201c}Scribe\u{201d}: why\n\
+                 {doc} refused by Anna (agent \u{201c}Scribe\u{201d})\n"
+            )
+        );
+    }
+
+    #[test]
+    fn an_effect_is_shown_as_what_is_sent() {
+        let r = Review {
+            base: 1,
+            by: 7,
+            reason: String::new(),
+            restores: 0,
+            parts: Vec::new(),
+            blind: false,
+            is_file: false,
+            was: ("Doc".into(), "".into(), false),
+            more: false,
+            name: "Doc".into(),
+            collection: "".into(),
+            trashed: false,
+            properties: Properties::new(),
+            binding: None,
+            schema: None,
+            digest: [0; 32],
+            impact: Vec::new(),
+            agent: "Scribe".into(),
+            affects: 0,
+            effect: Some(("supplier".into(), "one\ntwo\u{200b}".into())),
+        };
+        let text = proposal(&Before::default(), &r, &[], &|_| None);
+        for want in [
+            "agent \u{201c}Scribe\u{201d}",
+            "Send to \u{201c}supplier\u{201d}",
+            "  one\n  two<U+200B>\n",
+            "nothing is sent",
+        ] {
+            assert!(text.contains(want), "{want}: {text}");
+        }
+    }
+
+    #[test]
     fn an_import_says_what_stays_out_first() {
         let item = |name: &str, verdict| PlanItem {
             at: 1,
@@ -621,6 +739,9 @@ mod tests {
             ])),
             digest: [0; 32],
             impact: alloc::vec![crate::graph::Impact { id: 7, distance: 2 }],
+            agent: String::new(),
+            affects: 0,
+            effect: None,
         };
         let name = |id| (id != 7).then(|| format!("n{id}"));
         assert_eq!(

@@ -34,6 +34,8 @@ flowchart TD
   [ADR-0031](adr/0031-arm64-session-and-approval-hardening.md)), Baselines (named exact
   configurations: contents, comparison, restore; [ADR-0029](adr/0029-arm64-baselines.md)) and Transfer
   (export and import between installations; [ADR-0032](adr/0032-arm64-export-and-import.md)).
+  Agent grants gives a program an agent's channel: it reads what it was given and proposes
+  ([ADR-0033](adr/0033-arm64-governed-agents.md)).
 
 [ADR-0012](adr/0012-secure-model-native-os.md) sets the mandate: model objects define desired
 state and policy; a reference monitor mediates real access.

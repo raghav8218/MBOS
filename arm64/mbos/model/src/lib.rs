@@ -12,6 +12,7 @@
 extern crate alloc;
 
 pub mod acl;
+pub mod agent;
 pub mod baseline;
 pub mod bundle;
 pub mod capability;

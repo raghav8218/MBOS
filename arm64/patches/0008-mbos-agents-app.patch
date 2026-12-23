@@ -1,0 +1,60 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index bebb084..b914c7a 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -22,6 +22,16 @@ dependencies = [
+  "web",
+ ]
+ 
++[[package]]
++name = "agents"
++version = "0.1.0"
++dependencies = [
++ "mbos-client",
++ "vibe-app",
++ "vibe-rt",
++ "vibe-ui",
++]
++
+ [[package]]
+ name = "baselines"
+ version = "0.1.0"
+@@ -282,6 +292,14 @@ dependencies = [
+  "vibe-ui",
+ ]
+ 
++[[package]]
++name = "scribe"
++version = "0.1.0"
++dependencies = [
++ "mbos-client",
++ "vibe-rt",
++]
++
+ [[package]]
+ name = "sed"
+ version = "0.1.0"
+diff --git a/assets/etc/apps.conf b/assets/etc/apps.conf
+index 8d3fecb..4ee6599 100644
+--- a/assets/etc/apps.conf
++++ b/assets/etc/apps.conf
+@@ -29,4 +29,5 @@ Settings, settings, /bin/settings, network services
+ People, user, /bin/login people, model session
+ Approvals, check, /bin/review, model session approve
+ Transfer, upload, /bin/transfer, model session
++Agent grants, eye, /bin/agents, model session
+ Log out, lock, /bin/login, login
+diff --git a/libs/wm/src/apps.rs b/libs/wm/src/apps.rs
+index e012d5b..7cad152 100644
+--- a/libs/wm/src/apps.rs
++++ b/libs/wm/src/apps.rs
+@@ -211,7 +211,8 @@ mod tests {
+                 ("/bin/editor", caps::MODEL),
+                 ("/bin/login people", caps::MODEL | caps::SESSION),
+                 ("/bin/review", caps::MODEL | caps::SESSION | caps::APPROVE),
+-                ("/bin/transfer", caps::MODEL | caps::SESSION)
++                ("/bin/transfer", caps::MODEL | caps::SESSION),
++                ("/bin/agents", caps::MODEL | caps::SESSION)
+             ]
+         );
+         assert_eq!(caps::from_name("model"), Some(caps::MODEL));

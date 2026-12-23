@@ -321,6 +321,10 @@ pub fn export(
     let ids = selection(store, chosen, &baselines, readable)?;
     let number: BTreeMap<u64, u64> = ids.iter().copied().zip(1..).collect();
     let to = |id: u64| number.get(&id).copied().unwrap_or(0);
+    let agent = |n: u32| match store.agents.get(&n) {
+        Some(a) => alloc::format!(" (agent {})", a.name),
+        None => String::new(),
+    };
     let who = |p: u32| match store.acl.accounts.get(&p) {
         Some(a) => a.name.clone(),
         None if p == SYSTEM => "system".into(),
@@ -359,7 +363,11 @@ pub fn export(
         let mut before: Option<&Revision> = None;
         for rev in &o.revisions {
             let approver = rev.approval.as_ref().map(|a| a.approver);
-            told(&rev.past, rev.principal, &rev.stamp, approver).encode(&mut w);
+            let mut past = told(&rev.past, rev.principal, &rev.stamp, approver);
+            if let (None, Some(a)) = (&rev.past, &rev.approval) {
+                past.author.push_str(&agent(a.agent));
+            }
+            past.encode(&mut w);
             w.u64(rev.restored_from);
             if before.is_some_and(|b| b.text == rev.text && b.data == rev.data) {
                 w.u8(0);
@@ -751,7 +759,7 @@ pub fn plan(store: &Store, by: u32, bundle: &Bundle) -> Result<Plan, Error> {
     let (mut waiting, mut mine) = (0, 0);
     for q in store.governance.pending.values() {
         waiting += 1;
-        mine += (q.by == by) as usize;
+        mine += (q.by == by && q.agent == 0) as usize;
     }
     // What is refused takes with it what needs it: again until nothing more falls.
     loop {
@@ -982,6 +990,7 @@ impl Store {
                     if let Some(l) = self.objects.get_mut(&id) {
                         l.revisions.append(&mut made);
                     }
+                    self.drop_stale(id, by, time);
                     touched.push((id, to));
                 }
                 Verdict::Propose { from } => {
@@ -989,9 +998,7 @@ impl Store {
                         continue;
                     };
                     let candidate = Candidate::Edit(draft(l.latest(), &made[0]));
-                    let g = &mut self.governance;
-                    g.drop_on(id, |p| p.by != by || p.candidate == Candidate::End);
-                    g.add(id, by, from, candidate, "import".into());
+                    self.propose(by, id, from, candidate, "import".into(), time);
                     touched.push((id, 0));
                 }
                 _ => {}

@@ -41,6 +41,8 @@ use std::time::Duration;
 use crate::e2e::{Image, Report, shot};
 use crate::screenshot::{Session, SessionOpts};
 
+#[path = "e2e_mbos_agents.rs"]
+mod agents;
 #[path = "e2e_mbos_baselines.rs"]
 mod baselines;
 #[path = "e2e_mbos_transfer.rs"]
@@ -551,7 +553,8 @@ fn governed(s: &mut Session, r: &mut Report, out: &Path) -> Result<(), String> {
     wait(s, r, "objects: 1 documents: Contratto firmato (rev 2)");
     evidence(s, r, "mbos-36-applied", out)?;
     baselines::baselines(s, r, out)?;
-    transfer::transfer(s, r, out)
+    transfer::transfer(s, r, out)?;
+    agents::agents(s, r, out)
 }
 
 fn boot(rest: &[String], quiet: bool, img: &Path) -> Result<Session, String> {
@@ -1954,6 +1957,7 @@ pub fn run(rest: &[String], quiet: bool, out: &Path) -> Result<(Report, usize), 
     let rp = replay_journal(&mut fs)?;
     baselines::check_journal(&rp, &mut r);
     transfer::check_journal(&rp, &mut r);
+    agents::check_disk(&mut fs, &rp, &mut r);
     // It wrote while its person was logged in, and stopped with the session (ADR-0031):
     // Bruno's first revision is well after it.
     let last = fs

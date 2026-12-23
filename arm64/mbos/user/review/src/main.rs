@@ -9,6 +9,10 @@
 //! journal: after any other change the service refuses it, and the proposal is shown again.
 //! A proposal that touches something this person may not see cannot be approved by them.
 //!
+//! With nothing chosen it shows the audit: who proposed, decided and carried out what. What
+//! an agent proposed to send is sent on approval, once, to a simulated receiver
+//! (`mbos_client::outbox`, ADR-0033).
+//!
 //! Keyboard: arrows in the list, Ctrl+Enter approve, Ctrl+D refuse or withdraw.
 
 #![no_std]
@@ -22,10 +26,12 @@ use alloc::vec::Vec;
 
 use mbos_client::model::proto::{Entry, Pending, Reply, Request, Review};
 use mbos_client::model::{Error as ModelError, review};
+use mbos_client::outbox::{self, OUTBOX};
 use mbos_client::{Client, Failure};
 use vibe_app::{Context, WindowOptions};
 use vibe_rt::abi::signals;
 use vibe_rt::println;
+use vibe_rt::time::DateTime;
 use vibe_ui::*;
 
 vibe_rt::entry!(main);
@@ -81,6 +87,17 @@ fn describe(f: Failure) -> String {
             "The document store restarted: close this window and open it again".into()
         }
     }
+}
+
+fn when(ns: u64) -> String {
+    if ns == 0 {
+        return "(no clock)".into();
+    }
+    let d = DateTime::from_unix_ns(ns);
+    format!(
+        "{:02}-{:02} {:02}:{:02}:{:02}",
+        d.month, d.day, d.hour, d.minute, d.second
+    )
 }
 
 impl Approvals {
@@ -170,7 +187,11 @@ impl Approvals {
                 "This app was started without access to the document store.",
             ),
         }
+        let said = a.carry_out();
         a.reload(ui);
+        if let Some(s) = said {
+            a.say(ui, &s);
+        }
         ui.focus(a.list);
         a
     }
@@ -184,6 +205,67 @@ impl Approvals {
             .iter()
             .find(|e| e.id == id)
             .map(|e| e.name.clone())
+    }
+
+    /// Who proposed it: the person, or an agent of theirs.
+    fn maker(&self, p: &Pending) -> String {
+        let person = if p.by == self.me {
+            "you"
+        } else {
+            p.name.as_str()
+        };
+        if p.agent.is_empty() {
+            person.into()
+        } else {
+            format!("agent {} for {person}", review::visible(&p.agent))
+        }
+    }
+
+    /// Carries out what this person approved and is not known to have been sent: right after
+    /// the approval, and again whenever Approvals starts if that was interrupted. The
+    /// receiver does nothing for a key it has had (ADR-0033).
+    fn carry_out(&mut self) -> Option<String> {
+        let c = self.client.as_mut()?;
+        let mut said = None;
+        for e in c.effects().ok()? {
+            let mut first = false;
+            let done = c.carry_out(e.id, e.number, |e| match outbox::receive(OUTBOX, e) {
+                Ok(new) => {
+                    first = new;
+                    true
+                }
+                Err(_) => false,
+            });
+            println!(
+                "review: effect of proposal {} of object {}: {done:?}, first time {first}",
+                e.number, e.id
+            );
+            let to = review::visible(&e.to);
+            said = Some(match done {
+                Ok(()) if first => format!("Sent to {to}"),
+                Ok(()) => format!("{to} already had it: nothing was sent twice"),
+                Err(Failure::Service(ModelError::Conflict)) => {
+                    "The document changed after the approval: nothing was sent".into()
+                }
+                Err(_) => format!("Not sent to {to} yet: it is tried again when Approvals opens"),
+            });
+        }
+        said
+    }
+
+    /// The steps of the proposals so far, newest first.
+    fn history(&mut self) -> String {
+        let Some(Ok((lines, more))) = self.client.as_mut().map(|c| c.audit()) else {
+            return String::new();
+        };
+        if lines.is_empty() {
+            return String::new();
+        }
+        let mut out = format!("What happened so far:\n\n{}", review::audit(&lines, &when));
+        if more {
+            out.push_str("... and earlier steps, not shown.\n");
+        }
+        out
     }
 
     /// Reads what waits and shows the same proposal again. When it is not there any more
@@ -206,14 +288,7 @@ impl Approvals {
         let rows: Vec<String> = self
             .waiting
             .iter()
-            .map(|p| {
-                let who = if p.by == self.me {
-                    "you"
-                } else {
-                    p.name.as_str()
-                };
-                format!("{} \u{b7} {who}", review::visible(&p.object))
-            })
+            .map(|p| format!("{} \u{b7} {}", review::visible(&p.object), self.maker(p)))
             .collect();
         let n = rows.len();
         if let Some(l) = ui.list_model_mut::<Rows>(self.list) {
@@ -237,18 +312,20 @@ impl Approvals {
             };
             ui.set_text(self.title, title);
             ui.set_text(self.meta, meta);
-            ui.set_text(self.text, "");
+            let history = self.history();
+            println!(
+                "review: {} steps shown",
+                history.lines().count().saturating_sub(2)
+            );
+            ui.set_text(self.text, &history);
             ui.set_enabled(self.approve, false);
             ui.set_enabled(self.refuse, false);
             return;
         };
         ui.set_text(self.title, &review::visible(&p.object));
-        let mine = p.by == self.me;
-        let mut meta = format!(
-            "Proposal {} by {}",
-            p.number,
-            if mine { "you" } else { p.name.as_str() }
-        );
+        // Theirs to withdraw, not to decide.
+        let mine = !p.decide;
+        let mut meta = format!("Proposal {} by {}", p.number, self.maker(&p));
         if !p.reason.is_empty() {
             meta.push_str(&format!(" \u{b7} {}", review::visible(&p.reason)));
         }
@@ -292,7 +369,7 @@ impl Approvals {
         let c = self.client.as_mut().ok_or(Failure::Protocol)?;
         let r = c.review(p.id, p.number)?;
         let (mut now, mut content) = (review::Before::default(), Vec::new());
-        if r.base != 0 {
+        if r.base != 0 && r.effect.is_none() {
             let (_, properties, binding) = c.properties(p.id, r.base)?;
             let (_, schema) = c.schema(p.id, r.base)?;
             let file = c.read_bytes(p.id, r.base).ok();
@@ -322,10 +399,10 @@ impl Approvals {
         let (r, done) = match (approve, digest) {
             (true, Some(d)) => (c.approve(p.id, p.number, d), "approved"),
             (true, None) => return,
-            (false, _) if p.by == self.me => (c.refuse(p.id, p.number), "withdrawn"),
+            (false, _) if !p.decide => (c.refuse(p.id, p.number), "withdrawn"),
             (false, _) => (c.refuse(p.id, p.number), "refused"),
         };
-        let said = match r {
+        let mut said = match r {
             Ok(()) => {
                 println!("review: proposal {} of object {} {done}", p.number, p.id);
                 format!(
@@ -338,6 +415,9 @@ impl Approvals {
                 describe(f)
             }
         };
+        if approve && let Some(s) = self.carry_out() {
+            said = s;
+        }
         self.reload(ui);
         self.say(ui, &said);
     }

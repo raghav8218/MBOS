@@ -20,6 +20,7 @@
 //! * `persons-again` (after a reboot on that disk): the same accounts, shares and delay.
 //! * `baselines`…: named baselines (ADR-0029), see [`baselines`].
 //! * `proposals`…: whole-object proposals and hostile clients (ADR-0030), see [`proposals`].
+//! * `agents`, `agents-again`: agents, effects and audit (ADR-0033), see [`agents`].
 //! * `hardening`: residuals closed by ADR-0031, see [`hardening`].
 //! * `transfer-…`: export and import (ADR-0032), see [`transfer`].
 //! * `worker` (internal): one concurrent writer, the client channel as its only handle.
@@ -29,6 +30,7 @@
 
 extern crate alloc;
 
+mod agents;
 mod baselines;
 mod hardening;
 mod proposals;
@@ -2467,6 +2469,8 @@ fn main() -> i32 {
         "proposals" => proposals::proposals(&mut t, &ctl),
         "proposals-hammer" => proposals::hammer(&ctl),
         "proposals-verify" => proposals::verify(&mut t, &ctl),
+        "agents" => agents::agents(&mut t, &ctl),
+        "agents-again" => agents::agents_again(&mut t, &ctl),
         "hardening" => hardening::hardening(&mut t, &ctl),
         "transfer-export" => transfer::export(&mut t, &ctl),
         "transfer-import" => transfer::import(&mut t, &ctl),

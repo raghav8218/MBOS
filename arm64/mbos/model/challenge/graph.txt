@@ -1,0 +1,67 @@
+# Challenge Suite v0.3: ASC-02 (traceability), ASC-03 (impact), ASC-06 (baselines), ASC-09
+# (portability). Synthetic. The expected answers were worked out by hand from the drawing
+# below, before the runner existed; they are never produced by the engine.
+#
+#   need <- requirement <- function <- component <- test
+#    |          ^                \- alternate         |
+#    |          \------------ test                    |
+#    \-> evidence -> test        (a cycle through need)
+#        evidence -> component, pinned to revision 2
+#
+# Each `link` line is one revision of its first node: a node with n links is at n+1.
+node need
+node requirement
+node function
+node component
+node alternate
+node test
+node evidence
+node unrelated
+link requirement derives need live
+link function satisfies requirement live
+link component realizes function live
+link alternate realizes function live
+link test verifies requirement live
+link test exercises component live
+link evidence evidence-for test live
+link evidence records component 2
+link need reviewed-with evidence live
+
+expect out need = reviewed-with>evidence@3
+expect out test = exercises>component@2 verifies>requirement@2
+expect out evidence = evidence-for>test@3 records>component@2
+expect out unrelated =
+expect in need = requirement.derives
+expect in component = evidence.records test.exercises
+expect in requirement = function.satisfies test.verifies
+expect in requirement by verifies = test.verifies
+expect in unrelated =
+expect impact need = requirement:1 function:2 test:2 component:3 alternate:3 evidence:3
+expect impact function = component:1 alternate:1 test:2 evidence:3 need:4 requirement:5
+expect impact component = test:1 evidence:2 need:3 requirement:4 function:5 alternate:6
+expect impact unrelated =
+expect trail need = component>function>requirement>need alternate>function>requirement>need
+
+baseline one
+
+# Later work: a new follower, a new revision under the pin, a link removed.
+link unrelated uses need live
+revise component
+unlink test exercises
+
+expect in need = requirement.derives unrelated.uses
+expect out evidence = evidence-for>test@4 records>component@2
+expect impact component =
+expect impact need = requirement:1 unrelated:1 function:2 test:2 component:3 alternate:3 evidence:3
+
+baseline two
+revise need
+baseline three
+
+# What each baseline holds, whatever came after it.
+expect baseline one = alternate.realizes>function@2 component.realizes>function@2 evidence.evidence-for>test@3 evidence.records>component@2 function.satisfies>requirement@2 need.reviewed-with>evidence@3 requirement.derives>need@2 test.exercises>component@2 test.verifies>requirement@2
+expect baseline two = alternate.realizes>function@2 component.realizes>function@2 evidence.evidence-for>test@4 evidence.records>component@2 function.satisfies>requirement@2 need.reviewed-with>evidence@3 requirement.derives>need@2 test.verifies>requirement@2 unrelated.uses>need@2
+expect baseline three = alternate.realizes>function@2 component.realizes>function@2 evidence.evidence-for>test@4 evidence.records>component@2 function.satisfies>requirement@2 need.reviewed-with>evidence@3 requirement.derives>need@3 test.verifies>requirement@2 unrelated.uses>need@3
+expect revision one need = 2
+expect revision two component = 3
+expect revision three need = 3

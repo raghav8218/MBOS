@@ -38,6 +38,14 @@ build() { # build DIR: the commit, staged and built there
   stage=$(MBOS_STAGE="$1/stage" bash "$1/arm64/stage.sh")
   (cd "$stage" && clean cargo xtask build --release --ca-bundle "$work/no-roots.pem") >&2
   [ ! -e "$stage/target/vibeos/release/roots.txt" ] || { echo "trust anchors in the image" >&2; exit 1; }
+  # The same programs with the synthetic kitchen thread in place of the guide.
+  local built="$stage/target/vibeos/release"
+  cp "$built/kernel.bin" "$built/system.img" "$1/"
+  MBOS_STAGE="$1/stage" MBOS_GUIDE="$1/arm64/thread-demo" bash "$1/arm64/stage.sh" >&2
+  (cd "$stage" && clean cargo xtask build --release --ca-bundle "$work/no-roots.pem") >&2
+  [ ! -e "$built/roots.txt" ] || { echo "trust anchors in the demo image" >&2; exit 1; }
+  cmp "$built/kernel.bin" "$1/kernel.bin"
+  cp "$built/system.img" "$1/demo.img"
 }
 build "$work/one"
 build "$work/a second place"
@@ -45,18 +53,16 @@ build "$work/a second place"
 out="$root/dist/$version"
 rm -rf "$out" && mkdir -p "$out"
 name="mbos-$version-arm64"
-for f in kernel.bin system.img; do
-  cmp "$work/one/stage/target/vibeos/release/$f" "$work/a second place/stage/target/vibeos/release/$f"
+for f in kernel.bin system.img demo.img; do
+  cmp "$work/one/$f" "$work/a second place/$f"
+  cp "$work/one/$f" "$out/$name-$f"
 done
-echo "two builds, same bytes: kernel.bin system.img" >&2
-built="$work/one/stage/target/vibeos/release"
-cp "$built/kernel.bin" "$out/$name-kernel.bin"
-cp "$built/system.img" "$out/$name-system.img"
+echo "two builds, same bytes: kernel.bin system.img demo.img" >&2
 cp "$root/docs/RELEASE_NOTES.md" "$root/arm64/release/boot.sh" "$out/"
 (cd "$work/one/stage" && clean cargo metadata --locked --offline --format-version 1) > "$work/metadata.json"
 python3 "$root/arm64/release/sbom.py" "$version" "$commit" "$upstream" \
   "$(git -C "$root" log -1 --format=%ct "$commit")" "$work/metadata.json" "$work/one/stage" \
-  "$out/$name-kernel.bin" "$out/$name-system.img" > "$out/$name.spdx.json"
+  "$out/$name-kernel.bin" "$out/$name-system.img" "$out/$name-demo.img" > "$out/$name.spdx.json"
 {
   echo "MBOS $version. The files of this release contain:"
   echo

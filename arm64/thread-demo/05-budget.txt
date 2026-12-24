@@ -1,4 +1,7 @@
 Budget cucina
 
 Il budget segue le decisioni correnti sulla ristrutturazione.
+L'importo, in euro, sta nel campo "importo": chi ne ha bisogno collega
+questo documento, non copia la cifra.
+@field importo 50000
 @link decisioni 01-decisioni.txt live

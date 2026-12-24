@@ -1,0 +1,5 @@
+Contratto impresa
+
+Il contratto fittizio conserva la revisione 2 del budget, quella
+concordata alla firma, anche quando il budget cambia.
+@link budget 05-budget.txt pinned

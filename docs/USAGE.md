@@ -231,7 +231,8 @@ machine's clock and can be set by its administrator: it says when, not who vouch
 ### Try a complete Thread
 
 ```sh
-bash arm64/run.sh --thread-demo
+bash boot.sh --demo                  # with the files of a release
+bash arm64/run.sh --thread-demo      # from the source tree
 ```
 
 Open **Documents** from the desktop launcher, create the first account when asked and confirm
@@ -239,17 +240,24 @@ the recovery key.
 **Decisioni cucina** is selected on startup. Click **Thread** or press **Ctrl+G**. The centre of the graph is the
 selected document. On the left are its sources: **Planimetria cucina**, **Impresa
 Rossi** and **Preventivo cucina**. On the right, **Budget cucina** uses the decision
-directly and **Ordine lavori** uses it via the budget. **Verbale riunione** keeps
-revision 2 of the decision. Solid arrows are live links. Dotted arrows show the
+directly; **Ordine lavori** and **Relazione lavori** use it via the budget, and **Contratto
+impresa** keeps revision 2 of the budget. **Verbale riunione** keeps revision 2 of the decision. Solid arrows are live links. Dotted arrows show the
 revision they pin. The quote is at revision 2, while the decision still points
 to revision 1. Click any box to see its current revision and last change.
 
 Back in Documents, **Details** shows the impact of changing **Decisioni cucina**.
-**Budget cucina** is affected directly and **Ordine lavori** is affected in two
+**Budget cucina** is affected directly, **Ordine lavori** and **Relazione lavori** in two
 steps. **Verbale riunione** appears under **Pinned (not affected)**.
 
+Now change the budget. Close Thread, select **Budget cucina** and click the row **importo =
+"50000"** in Details: the field editor below takes it. Write 60000 and press **Set**. Before
+anything is saved a question names what follows the budget: Ordine lavori and Relazione lavori.
+**Set** makes revision 3. In **Relazione lavori** the link now says "live, now rev. 3"; in
+**Contratto impresa** it still says "pinned, rev. 2", the revision with 50000, which stays in the
+budget's History. A link leads to a document: the text of the report is not rewritten.
+
 The demo is offline and uses synthetic documents saved to
-`arm64/thread-demo-disk.img`. Changes persist across launches. Run
+`arm64/thread-demo-disk.img` (with a release: `mbos-demo-data.img` where you started it). Changes persist across launches. Run
 `bash arm64/run.sh --thread-demo --fresh` to discard demo changes and reload the
 original example. On your usual disk, try Thread on the guide's **Collegamenti**.
 

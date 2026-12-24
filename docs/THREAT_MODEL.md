@@ -58,7 +58,7 @@ threat model because they hold equally for the ARM64 disk and image: a full rewr
 journal with recomputed digests is undetected without a head kept elsewhere, and records are
 not signed (was T-17); rolling the disk back to an older valid copy silently loses
 acknowledged history (T-18, R-024); no secure boot, signed image or anti-rollback (T-20,
-R-024, R-027); no SBOM, dependency review or signed release, the pinned upstream and
+R-024, R-027); a release has a list of its parts, not validated; no dependency review, no signed release; the pinned upstream and
 toolchain are trusted (T-21, R-027).
 
 ARM64 object channel attenuation: the trusted service stores the scope per connection, not in client requests. A delegated object channel cannot widen its scope or write right, including legacy redelegation; backup authority is stripped. List/search, notifications and graph endpoints use the same scope check. Trusted launcher bindings remain principal-wide, and revocation remains principal-wide. No persistent ACL or per-object revocation claim. Preview head and timing are possible global-state side channels; do not expose global preview digests to restricted clients.

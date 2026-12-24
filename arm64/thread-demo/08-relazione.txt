@@ -1,0 +1,5 @@
+Relazione lavori
+
+La relazione rimanda al budget corrente: il collegamento porta sempre
+all'ultima revisione.
+@link budget 05-budget.txt live

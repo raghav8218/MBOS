@@ -24,7 +24,9 @@ Evidence: [ROADMAP](docs/ROADMAP.md).
 - Runnable oracles of the [Challenge Suite](docs/ASOT_CHALLENGE_SUITE.md) and a comparison with
   ordinary files (`arm64/challenge/compare.py`).
 - Release files built twice and compared, list of contents, licences
-  ([RELEASING](docs/RELEASING.md)).
+  ([RELEASING](docs/RELEASING.md)); the kitchen renovation as an image of its own, `boot.sh --demo`.
+- Kitchen renovation: the budget has an amount, a report follows it, a contract keeps the
+  revision agreed.
 - Fixed, found by the independent review: a proposal of the largest size left a journal that did
   not open at the next start (present since proposals exist); see
   [ADR-0030](docs/adr/0030-arm64-whole-object-proposals.md).

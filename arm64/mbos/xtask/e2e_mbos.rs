@@ -2041,13 +2041,17 @@ pub fn run_thread_demo(
     for (phase, expected) in [
         (
             "thread-demo",
-            "modeld: first start: added 7 guide documents, 6 with links",
+            "modeld: first start: added 9 guide documents, 8 with links",
         ),
-        ("thread-demo-reboot", "modeld: ready, 23 records"),
+        ("thread-demo-reboot", "modeld: ready, 30 records"),
     ] {
         let mut s = boot(rest, quiet, &img)?;
         let res = sign_in(&mut s, phase == "thread-demo")
             .and_then(|()| show_thread_demo(&mut s, &mut r, out, phase, expected));
+        let res = res.and_then(|()| match phase {
+            "thread-demo" => change_budget(&mut s, &mut r, out),
+            _ => Ok(()),
+        });
         if res.is_err() {
             let _ = shot(&mut s, &format!("mbos-{phase}-failure"), out);
         }
@@ -2061,11 +2065,22 @@ pub fn run_thread_demo(
         .store
         .get(1)
         .and_then(|o| o.latest().properties.get("preventivo"));
+    let link = |id| {
+        rp.store
+            .get(id)
+            .and_then(|o| o.latest().properties.get("budget"))
+    };
     r.check(
         rp.torn == 0
-            && rp.records == 24
+            && rp.records == 31
             && rp.store.get(4).is_some_and(|o| o.revision() == 2)
-            && quote_pin == Some(&Value::Reference(Reference { id: 4, revision: 1 })),
+            && quote_pin == Some(&Value::Reference(Reference { id: 4, revision: 1 }))
+            && rp.store.get(5).is_some_and(|o| {
+                o.revision() == 3
+                    && o.latest().properties.get("importo") == Some(&Value::Text("60000".into()))
+            })
+            && link(8) == Some(&Value::Reference(Reference { id: 5, revision: 0 }))
+            && link(9) == Some(&Value::Reference(Reference { id: 5, revision: 2 })),
         || {
             format!(
                 "demo journal: {} records, {} torn bytes, quote pin {quote_pin:?}",
@@ -2074,6 +2089,41 @@ pub fn run_thread_demo(
         },
     );
     Ok((r, bad))
+}
+
+/// The budget goes from 50000 to 60000 (revision 2 to 3), after the question that names
+/// what follows it; then the report leads to revision 3 and the contract to revision 2.
+fn change_budget(s: &mut Session, r: &mut Report, out: &Path) -> Result<(), String> {
+    s.chord(&["alt", "f4"])?; // Thread covers Documents
+    sleep(1000);
+    let docs = windows(s)
+        .into_iter()
+        .find(|w| w.title == "Documents")
+        .ok_or("no Documents window")?;
+    focus(s, &docs.id)?;
+    search(s, "Budget cucina")?;
+    wait(
+        s,
+        r,
+        "objects: impact object 5: 2 affected, 1 pinned not affected",
+    );
+    sleep(800);
+    let c = find(s, &docs.id)?.content;
+    retype(s, c.x + FIELD.0, c.y + FIELD.1, "importo")?;
+    retype(s, c.x + VALUE.0, c.y + VALUE.1, "60000")?;
+    click(s, c.x + SET.0, c.y + SET.1)?;
+    wait(s, r, "objects: confirm change to object 5: affects 2");
+    evidence(s, r, "mbos-thread-demo-impact", out)?;
+    s.chord(&["ret"])?;
+    wait(s, r, "objects: set field importo of object 5 as revision 3");
+    search(s, "Contratto impresa")?;
+    wait(
+        s,
+        r,
+        "objects: details object 9 revision 2: 0 fields, 1 links",
+    );
+    evidence(s, r, "mbos-thread-demo-contract", out)?;
+    Ok(())
 }
 
 fn show_thread_demo(
@@ -2093,7 +2143,7 @@ fn show_thread_demo(
         mark,
         &[
             "objects: showing object 1 revision 2 of 2",
-            "objects: impact object 1: 2 affected, 1 pinned not affected",
+            "objects: impact object 1: 3 affected, 1 pinned not affected",
             "objects: window shown",
         ],
     );
@@ -2106,8 +2156,8 @@ fn show_thread_demo(
         mark,
         &[
             "objects: opened the thread of object 1",
-            "thread: focus 1: 7 boxes, 6 links, cuts []",
-            "thread: drew 7 boxes in ",
+            "thread: focus 1: 9 boxes, 8 links, cuts []",
+            "thread: drew 9 boxes in ",
             "thread: window shown",
         ],
     );

@@ -40,9 +40,6 @@ vibe_rt::entry!(main);
 #[derive(Clone, Debug)]
 enum Msg {
     Canvas(CanvasEvent),
-    /// Task 4 wires these; they are shown, disabled, so the bar does not move later.
-    Impact,
-    Back,
 }
 
 /// Logical sizes of a box (scaled with `CanvasDraw::px` when drawn).
@@ -167,11 +164,6 @@ impl View {
                     .align_items(Align::Center)
                     .children(|b| {
                         b.heading("Thread").fill().bind(&mut v.heading);
-                        b.button("Impact").enabled(false).on_click(Msg::Impact);
-                        b.button("Back")
-                            .icon(Icon::ArrowLeft)
-                            .enabled(false)
-                            .on_click(Msg::Back);
                     });
                 b.canvas(Color::TRANSPARENT)
                     .fill()
@@ -672,7 +664,7 @@ impl App for View {
                 let id = self.placed.as_ref().and_then(|l| hit(l, pos.x, pos.y));
                 self.select(ui, id);
             }
-            Msg::Canvas(_) | Msg::Impact | Msg::Back => {}
+            Msg::Canvas(_) => {}
         }
     }
 }

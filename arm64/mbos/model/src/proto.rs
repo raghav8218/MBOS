@@ -385,9 +385,19 @@ pub enum Request {
     /// was shown, so a file swapped meanwhile is refused). Allowed on a journal the service
     /// refuses to serve: it is the way back. Answered by `Restored`; the service then stops
     /// so it starts again from the restored journal, and every channel closes.
+    ///
+    /// A backup sealed with this installation's key needs nothing more; one from another
+    /// needs its `recovery` key ("" otherwise): without it, `Conflict`.
     RestoreBackup {
         path: String,
         head: [u8; 32],
+        recovery: String,
+    },
+    /// Reads the backup at `path` as [`Request::RestoreBackup`] would and replaces nothing.
+    /// Answered by `Checked`.
+    CheckBackup {
+        path: String,
+        recovery: String,
     },
 }
 
@@ -620,6 +630,13 @@ pub enum Reply {
     },
     Restored {
         records: u64,
+    },
+    /// A complete backup: its chain head, records and documents, and whether it is sealed.
+    Checked {
+        head: [u8; 32],
+        records: u64,
+        objects: u64,
+        sealed: bool,
     },
     /// `(person, name, edit)` for each share of the object.
     Shares(Vec<(u32, String, bool)>),
@@ -911,7 +928,12 @@ impl Request {
                 &mut w
             }
             Request::Backup { offset } => w.u8(12).u64(*offset),
-            Request::RestoreBackup { path, head } => w.u8(13).str(path).bytes(head),
+            Request::RestoreBackup {
+                path,
+                head,
+                recovery,
+            } => w.u8(13).str(path).bytes(head).str(recovery),
+            Request::CheckBackup { path, recovery } => w.u8(68).str(path).str(recovery),
         };
         w.0
     }
@@ -1145,6 +1167,10 @@ impl Request {
                 number: r.u64()?,
             },
             67 => Request::Audit { after: r.u64()? },
+            68 => Request::CheckBackup {
+                path: r.str(crate::MAX_PATH)?,
+                recovery: r.str(MAX_NAME)?,
+            },
             42 => Request::CreateBaseline {
                 name: r.str(MAX_NAME)?,
                 shared: flag(r.u8()?)?,
@@ -1171,6 +1197,7 @@ impl Request {
             13 => Request::RestoreBackup {
                 path: r.str(crate::MAX_PATH)?,
                 head: r.bytes(32)?.try_into().map_err(|_| Error::Malformed)?,
+                recovery: r.str(MAX_NAME)?,
             },
             _ => return Err(Error::Malformed),
         };
@@ -1660,6 +1687,18 @@ impl Reply {
             Reply::Restored { records } => {
                 w.u8(11).u64(*records);
             }
+            Reply::Checked {
+                head,
+                records,
+                objects,
+                sealed,
+            } => {
+                w.u8(40)
+                    .bytes(head)
+                    .u64(*records)
+                    .u64(*objects)
+                    .u8(*sealed as u8);
+            }
             Reply::Shares(v) | Reply::Accounts(v) => {
                 w.u8(if matches!(self, Reply::Shares(_)) {
                     21
@@ -1853,6 +1892,12 @@ impl Reply {
                 bytes: r.bytes(CHUNK)?.into(),
             },
             11 => Reply::Restored { records: r.u64()? },
+            40 => Reply::Checked {
+                head: r.bytes(32)?.try_into().map_err(|_| Error::Malformed)?,
+                records: r.u64()?,
+                objects: r.u64()?,
+                sealed: flag(r.u8()?)?,
+            },
             kind @ (21 | 22) => {
                 let n = count(&mut r)?;
                 let mut v = Vec::with_capacity(n);
@@ -2204,14 +2249,30 @@ pub enum LoginRequest {
     Login { name: String, password: String },
     /// Create the administrator: refused once any account exists; then as `Login`.
     FirstAccount { name: String, password: String },
+    /// The recovery key of the `Recovery` just answered on this channel is written down: do
+    /// what the request before it asked. Until then nothing has been done.
+    Kept,
+    /// The recovery key and a new password for the administrator, who is then logged in.
+    Recover { key: String, password: String },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LoginReply {
     State {
         accounts: bool,
+        /// The journal is sealed and no one has logged in since the start.
+        locked: bool,
     },
     Ok,
+    /// Documents are about to be sealed for the first time: this key opens them if every
+    /// password is lost. It is told once; answer [`LoginRequest::Kept`].
+    /// `before`: there were documents in the clear.
+    Recovery {
+        key: String,
+        before: bool,
+    },
+    /// Logged in, but the documents, in the clear until now, could not be sealed.
+    Unsealed,
     /// Wrong name or password, or not yet: `wait_s` seconds before the next try is checked
     /// (0: may try again now). Never says which.
     Refused {
@@ -2228,6 +2289,8 @@ impl LoginRequest {
             LoginRequest::State => w.u8(1),
             LoginRequest::Login { name, password } => w.u8(2).str(name).str(password),
             LoginRequest::FirstAccount { name, password } => w.u8(3).str(name).str(password),
+            LoginRequest::Kept => w.u8(4),
+            LoginRequest::Recover { key, password } => w.u8(5).str(key).str(password),
         };
         w.0
     }
@@ -2246,6 +2309,11 @@ impl LoginRequest {
                     LoginRequest::FirstAccount { name, password }
                 }
             }
+            4 => LoginRequest::Kept,
+            5 => LoginRequest::Recover {
+                key: r.str(MAX_NAME)?,
+                password: r.str(crate::password::MAX_PASSWORD)?,
+            },
             _ => return Err(Error::Malformed),
         };
         r.end()?;
@@ -2261,12 +2329,14 @@ impl LoginReply {
         let mut w = Writer::default();
         w.u32(seq);
         match self {
-            LoginReply::State { accounts } => w.u8(1).u8(*accounts as u8),
+            LoginReply::State { accounts, locked } => w.u8(1).u8(*accounts as u8).u8(*locked as u8),
             LoginReply::Ok => w.u8(2),
             LoginReply::Refused { wait_s } => w.u8(3).u32(*wait_s),
             LoginReply::Failed(e) => w
                 .u8(4)
                 .u8(ERRORS.iter().position(|x| x == e).unwrap_or(0) as u8),
+            LoginReply::Recovery { key, before } => w.u8(5).str(key).u8(*before as u8),
+            LoginReply::Unsealed => w.u8(6),
         };
         w.0
     }
@@ -2277,7 +2347,13 @@ impl LoginReply {
         let rep = match r.u8()? {
             1 => LoginReply::State {
                 accounts: flag(r.u8()?)?,
+                locked: flag(r.u8()?)?,
             },
+            5 => LoginReply::Recovery {
+                key: r.str(MAX_NAME)?,
+                before: flag(r.u8()?)?,
+            },
+            6 => LoginReply::Unsealed,
             2 => LoginReply::Ok,
             3 => LoginReply::Refused { wait_s: r.u32()? },
             4 => LoginReply::Failed(*ERRORS.get(r.u8()? as usize).ok_or(Error::Malformed)?),
@@ -2295,12 +2371,17 @@ pub struct SessionNotice {
     pub principal: u32,
     pub name: String,
     pub admin: bool,
+    /// Which start of the service this is: as in the message that a later one is locked.
+    pub start: u64,
 }
 
 impl SessionNotice {
     pub fn encode(&self) -> Vec<u8> {
         let mut w = Writer::default();
-        w.u32(self.principal).str(&self.name).u8(self.admin as u8);
+        w.u32(self.principal)
+            .str(&self.name)
+            .u8(self.admin as u8)
+            .u64(self.start);
         w.0
     }
 
@@ -2310,6 +2391,7 @@ impl SessionNotice {
             principal: r.u32()?,
             name: r.str(crate::acl::MAX_PERSON)?,
             admin: flag(r.u8()?)?,
+            start: r.u64()?,
         };
         r.end()?;
         if n.principal == 0 || n.principal == crate::SYSTEM {
@@ -2434,6 +2516,11 @@ mod tests {
             Request::RestoreBackup {
                 path: "/data/home/Backups/a.mbos".into(),
                 head: [7; 32],
+                recovery: "".into(),
+            },
+            Request::CheckBackup {
+                path: "/data/home/Backups/a.mbos".into(),
+                recovery: "ABCD".into(),
             },
             Request::History { id: 3 },
             Request::Create {
@@ -2617,6 +2704,12 @@ mod tests {
                 bytes: alloc::vec![0, 255, 7],
             },
             Reply::Restored { records: 3 },
+            Reply::Checked {
+                head: [7; 32],
+                records: 3,
+                objects: 2,
+                sealed: true,
+            },
             Reply::History {
                 id: 1,
                 revisions: alloc::vec![
@@ -3165,11 +3258,24 @@ mod semantic_wire_tests {
                 name: "Daniele".into(),
                 password: "12345678".into(),
             },
+            LoginRequest::Kept,
+            LoginRequest::Recover {
+                key: "ABCD".into(),
+                password: "12345678".into(),
+            },
         ] {
             assert_eq!(LoginRequest::decode(&req.encode(2)), Ok((2, req)));
         }
         for rep in [
-            LoginReply::State { accounts: true },
+            LoginReply::State {
+                accounts: true,
+                locked: false,
+            },
+            LoginReply::Recovery {
+                key: "AB-CD".into(),
+                before: true,
+            },
+            LoginReply::Unsealed,
             LoginReply::Ok,
             LoginReply::Refused { wait_s: 30 },
             LoginReply::Failed(Error::Denied),
@@ -3180,12 +3286,14 @@ mod semantic_wire_tests {
             principal: 1001,
             name: "Laura".into(),
             admin: false,
+            start: 7,
         };
         assert_eq!(SessionNotice::decode(&n.encode()), Ok(n));
         let system = SessionNotice {
             principal: crate::SYSTEM,
             name: "x".into(),
             admin: true,
+            start: 7,
         };
         assert_eq!(
             SessionNotice::decode(&system.encode()),

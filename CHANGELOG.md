@@ -4,6 +4,9 @@
 First research release. What it is not and its limits: [release notes](docs/RELEASE_NOTES.md).
 Evidence: [ROADMAP](docs/ROADMAP.md).
 
+- **Documents encrypted on the disk** ([ADR-0034](docs/adr/0034-arm64-journal-encryption.md)):
+  opened by any person's password or by a recovery key shown once; locked after every start.
+  A disk from before is encrypted at the administrator's next login.
 - **Agents** ([ADR-0033](docs/adr/0033-arm64-governed-agents.md)): grants to one document,
   proposals, effects carried out once by a simulated receiver, audit. Apps Agent grants and a
   scripted agent.

@@ -60,10 +60,36 @@ Only Approvals can decide: no other program can, even one that can write your do
 Proposals survive logging out and restarting. **Stop requiring approval** (Ctrl+P, the owner)
 is itself a proposal another person approves (unless no one else can edit it any more, and
 not because you disabled their account).
-Share is also Ctrl+U. Not private: files in Home (`/data/home`), and the disk image itself
-(not encrypted). Tests: `python3 arm64/model-test.py "$STAGE"` phases `persons`, `governance`,
+Share is also Ctrl+U. Not private: files in Home (`/data/home`). Tests: `python3 arm64/model-test.py "$STAGE"` phases `persons`, `governance`,
 `proposals` (hostile clients) and three power cuts during approvals; the desktop e2e
 (screenshots mbos-32 to mbos-36).
+
+**Encryption** ([ADR-0034](adr/0034-arm64-journal-encryption.md)). Documents, their history and
+the accounts are encrypted on the disk; files in Home, exports included, are not.
+
+- Creating the first account shows the **recovery key**, once. Write it on paper, then press
+  **I have written it down**; closing the window instead makes no account. A disk from an
+  earlier version is encrypted, and its key shown, at the administrator's next login.
+- After every start the documents are **locked until someone logs in**. Any person's password
+  opens them, once they have logged in since the disk was encrypted. This also holds when
+  the document service restarts by itself: Documents asks for the login again. Logging out
+  does not lock them again; shutting down does.
+- **Password lost…** in the Log in window takes the recovery key (capitals, dashes and spaces do
+  not matter) and a new password for the administrator. If every password and the recovery
+  key are lost, so are the documents.
+- It protects a disk from who has no password. It does not protect persons from each other
+  outside MBOS: with the disk image and any one account's password all documents can be opened.
+- Backups made before the disk was encrypted are not: delete them from `/data/home/Backups`.
+- After the service restarted, starting a program that uses documents closes every window
+  before the login: save open files first.
+- **Backups** (Ctrl+B) are encrypted with the same key. To restore one on another
+  installation choose it with Restore Backup…: a field asks for the recovery key of the installation
+  that made it. Afterwards the names, passwords and recovery key are the ones of the backup. Keep the former
+  recovery key as well: the copy made just before the restore opens only with it.
+
+Tests: `model-test.py` phases `seal` to `before-last` (power cuts while a password changes, a
+damaged file, a backup carried elsewhere, a disk from before); desktop e2e screenshots mbos-16b,
+mbos-18b, mbos-29.
 
 **Challenge Suite.** `cargo test --locked -p mbos-model --test challenge -- --nocapture
 --test-threads=1` in the staged tree prints which oracles of the
@@ -208,7 +234,8 @@ machine's clock and can be set by its administrator: it says when, not who vouch
 bash arm64/run.sh --thread-demo
 ```
 
-Open **Documents** from the desktop launcher and create the first account when asked.
+Open **Documents** from the desktop launcher, create the first account when asked and confirm
+the recovery key.
 **Decisioni cucina** is selected on startup. Click **Thread** or press **Ctrl+G**. The centre of the graph is the
 selected document. On the left are its sources: **Planimetria cucina**, **Impresa
 Rossi** and **Preventivo cucina**. On the right, **Budget cucina** uses the decision

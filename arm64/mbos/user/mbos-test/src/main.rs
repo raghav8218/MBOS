@@ -34,6 +34,7 @@ mod agents;
 mod baselines;
 mod hardening;
 mod proposals;
+mod sealing;
 mod transfer;
 
 use alloc::format;
@@ -1229,6 +1230,7 @@ fn restore(c: &mut Client, path: &str, head: [u8; 32]) -> Result<Reply, Failure>
     c.call(&Request::RestoreBackup {
         path: path.into(),
         head,
+        recovery: String::new(),
     })
 }
 
@@ -1912,7 +1914,11 @@ fn persons(t: &mut T, ctl: &Control) {
     };
     let mut l = mbos_client::Login::from_handle(h);
     t.check(
-        l.call(&LoginRequest::State) == Ok(LoginReply::State { accounts: false }),
+        l.call(&LoginRequest::State)
+            == Ok(LoginReply::State {
+                accounts: false,
+                locked: false,
+            }),
         "no accounts yet",
     );
     t.check(
@@ -1923,10 +1929,7 @@ fn persons(t: &mut T, ctl: &Control) {
         "first account: a password under 8 bytes is refused",
     );
     t.check(
-        l.call(&LoginRequest::FirstAccount {
-            name: "Anna".into(),
-            password: ANNA_PASSWORD.into(),
-        }) == Ok(LoginReply::Ok),
+        sealing::first_account(&mut l, "Anna", ANNA_PASSWORD),
         "first account created and logged in",
     );
     t.check(
@@ -2268,7 +2271,9 @@ fn persons(t: &mut T, ctl: &Control) {
     );
 }
 
-/// After a reboot on the persons disk: accounts, shares, privacy and the login delay.
+/// After a reboot on the persons disk: accounts, shares and privacy. (Failed logins before
+/// a start do not delay the first one after it: until it succeeds the journal that counts
+/// them is sealed. `seal-again` has the delay of a locked start.)
 fn persons_again(t: &mut T, ctl: &Control) {
     let mut a = Client::from_handle(ctl.bind(ANNA, true).unwrap());
     let mut b = Client::from_handle(ctl.bind(BRUNO, true).unwrap());
@@ -2285,15 +2290,6 @@ fn persons_again(t: &mut T, ctl: &Control) {
     t.check(
         z.is_some_and(|(z, rev)| b.write(z, rev, "Bruno again").is_ok()),
         "the edit share survives reboot",
-    );
-    let Ok((h, _)) = ctl.bind_login() else {
-        t.check(false, "login channel bound");
-        return;
-    };
-    let mut l = mbos_client::Login::from_handle(h);
-    t.check(
-        matches!(login(&mut l, "Anna", "guess-again"), Some(LoginReply::Refused { wait_s }) if wait_s > 0),
-        "the login delay survives reboot",
     );
 }
 
@@ -2453,7 +2449,25 @@ fn main() -> i32 {
         return 1;
     };
     let mut t = T { failed: 0 };
+    // Every other phase that finds a sealed journal has someone open it first.
+    if !["seal", "recovery", "before", "elsewhere"]
+        .iter()
+        .any(|p| phase.starts_with(p))
+    {
+        sealing::open_documents(&ctl);
+    }
     match phase {
+        "seal" => sealing::seal(&mut t, &ctl),
+        "seal-again" => sealing::seal_again(&mut t, &ctl),
+        "seal-full" => sealing::full(&mut t, &ctl),
+        "seal-crash" => sealing::crash(&ctl),
+        "seal-verify" => sealing::crash_verify(&mut t, &ctl),
+        "recovery" => sealing::recovery(&mut t, &ctl),
+        "recovery-again" => sealing::recovery_again(&mut t, &ctl),
+        "elsewhere" => sealing::elsewhere(&mut t, &ctl),
+        "before" => sealing::before(&mut t, &ctl),
+        "before-again" => sealing::before_again(&mut t, &ctl),
+        "before-last" => sealing::before_last(&mut t, &ctl),
         "first" => first(&mut t, &ctl),
         "second" => second(&mut t, &ctl),
         "damaged" => damaged(&mut t, &ctl),

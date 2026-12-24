@@ -401,8 +401,37 @@ fn sign_in_as(
         s.type_text(password)?;
     }
     s.chord(&["ret"])?;
+    if first {
+        keep_key(s)?;
+    }
     s.wait_serial(&format!("compositor: session of {principal} ({name})"), T)?;
     s.rewind(mark);
+    sleep(800);
+    Ok(())
+}
+
+/// The recovery key is shown (ADR-0034); the button says it is written down.
+fn keep_key(s: &mut Session) -> Result<(), String> {
+    s.wait_serial("login: recovery key shown", T)?;
+    sleep(1000);
+    s.chord(&["tab"])?;
+    s.chord(&["spc"])
+}
+
+/// After modeld started again: the documents are locked, so Documents asks for a login
+/// first and opens after it.
+fn reopen(s: &mut Session, r: &mut Report, out: &Path, shot: &str) -> Result<(), String> {
+    launch(s, "docu")?;
+    wait(s, r, "compositor: the documents are locked, log in again");
+    wait(s, r, "compositor: launched /bin/login");
+    sleep(1500);
+    evidence(s, r, shot, out)?;
+    s.type_text(LOGIN_NAME)?;
+    s.chord(&["tab"])?;
+    s.type_text(PASSWORD)?;
+    s.chord(&["ret"])?;
+    wait(s, r, "modeld: ready, ");
+    wait(s, r, "objects: window shown");
     sleep(800);
     Ok(())
 }
@@ -421,7 +450,22 @@ fn persons(s: &mut Session, r: &mut Report, out: &Path) -> Result<(), String> {
         sleep(1500);
         s.rewind(mark);
     }
-    sign_in(s, true)?;
+    let mark = s.position();
+    launch(s, "log out")?;
+    s.wait_serial("compositor: launched /bin/login", T)?;
+    sleep(1500);
+    s.type_text(LOGIN_NAME)?;
+    s.chord(&["tab"])?;
+    s.type_text(PASSWORD)?;
+    s.chord(&["tab"])?;
+    s.type_text(PASSWORD)?;
+    s.chord(&["ret"])?;
+    s.wait_serial("login: recovery key shown", T)?;
+    s.rewind(mark);
+    sleep(1000);
+    evidence(s, r, "mbos-29-recovery-key", out)?;
+    keep_key(s)?;
+    s.wait_serial("compositor: session of 1000 (Tester)", T)?;
     launch(s, "peop")?;
     wait(s, r, "login: people window for Tester");
     sleep(1200);
@@ -864,9 +908,7 @@ fn recovery(s: &mut Session, r: &mut Report, out: &Path) -> Result<(), String> {
     // Opened again, Documents works: a document made after the backup.
     s.chord(&["alt", "f4"])?;
     sleep(800);
-    launch(s, "docu")?;
-    wait(s, r, "objects: window shown");
-    sleep(800);
+    reopen(s, r, out, "mbos-16b-locked")?;
     s.type_text(LATER)?;
     s.chord(&["ret"])?;
     wait(
@@ -896,11 +938,9 @@ fn recovery(s: &mut Session, r: &mut Report, out: &Path) -> Result<(), String> {
     evidence(s, r, "mbos-18-restored", out)?;
     s.chord(&["ret"])?;
     wait(s, r, "init: started /bin/modeld, pid");
-    wait(s, r, "modeld: ready, ");
+    wait(s, r, "modeld: the journal is sealed; waiting for a login");
     sleep(800);
-    launch(s, "docu")?;
-    wait(s, r, "objects: window shown");
-    sleep(800);
+    reopen(s, r, out, "mbos-18b-locked")?;
     s.chord(&["ctrl", "f"])?;
     s.type_text(LATER)?;
     wait(s, r, &format!("objects: search \"{LATER}\": 0 matches"));
@@ -1646,7 +1686,19 @@ fn replay_journal(
     let bytes = fs
         .read_file("/.model/journal")
         .map_err(|e| format!("host read of the journal: {e:?}"))?;
-    mbos_model::journal::replay(&bytes).map_err(|c| format!("journal corrupt at {}", c.offset))
+    use mbos_model::vault;
+    // Sealed (ADR-0034): opened as the person does, with the password.
+    if !vault::is_sealed(&bytes) || bytes.windows(6).any(|w| w == b"Tester") {
+        return Err("the journal is not sealed".into());
+    }
+    let (header, _) = vault::Header::decode(&bytes).map_err(|e| format!("header: {e:?}"))?;
+    let salt = header.salt_for(LOGIN_NAME);
+    let kek = mbos_model::password::derive(PASSWORD.as_bytes(), &salt, header.iterations);
+    let (_, key) = header.open(&kek).ok_or("the password does not open it")?;
+    let o = vault::open(&bytes, &key).map_err(|c| format!("journal corrupt at {}", c.offset))?;
+    let mut rp = o.replay;
+    rp.torn = o.torn;
+    Ok(rp)
 }
 
 fn check_journal(img: &Path, r: &mut Report) -> Result<(), String> {
@@ -1656,8 +1708,9 @@ fn check_journal(img: &Path, r: &mut Report) -> Result<(), String> {
     // rename, collection, two imports, Trash and back.
     // Step 6: three documents, the type and its revision, two emails, two bindings, the
     // link to Mario, his migration and phone.
-    // step 7: the file, its pin, its revision; the account and two boots' logins.
-    let want_records = GUIDE_RECORDS + 14 + 12 + 3 + ACCOUNT_RECORDS + 2 * LOGIN_RECORDS;
+    // step 7: the file, its pin, its revision; the account, two boots' logins and the one
+    // after the restore.
+    let want_records = GUIDE_RECORDS + 14 + 12 + 3 + ACCOUNT_RECORDS + 3 * LOGIN_RECORDS;
     r.check(rp.torn == 0 && rp.records == want_records, || {
         format!("journal: {} records, {} torn bytes", rp.records, rp.torn)
     });

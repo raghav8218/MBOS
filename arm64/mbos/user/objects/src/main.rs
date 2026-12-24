@@ -70,7 +70,7 @@ use mbos_client::model::schema::{Kind, Rule, Schema};
 use mbos_client::model::semantic::{Reference, Value};
 use mbos_client::model::store::{Field, valid_name};
 use mbos_client::model::trace::Relation;
-use mbos_client::model::{Error as ModelError, MAX_JOURNAL, MAX_NAME, MAX_TEXT};
+use mbos_client::model::{Error as ModelError, MAX_NAME, MAX_TEXT};
 use mbos_client::{Client, Failure};
 use vibe_app::dialogs::{DialogMsg, Dialogs, FileDialog, MessageBox};
 use vibe_app::{Context, WindowOptions};
@@ -113,6 +113,8 @@ enum Msg {
     Backup,
     PickBackup,
     BackupPicked(Option<String>),
+    /// The recovery key of a backup from another installation was typed.
+    OtherBackup,
     RestoreAnswer(Option<usize>),
     RestoreAnyway(Option<usize>),
     Restored,
@@ -442,6 +444,13 @@ struct Explorer {
     trash_btn: WidgetId,
     export_btn: WidgetId,
     usage: WidgetId,
+    /// The row that asks for the recovery key of a backup sealed elsewhere, its field, and
+    /// that backup.
+    other_row: WidgetId,
+    other_key: WidgetId,
+    other: Option<String>,
+    /// The recovery key for `restore_from` ("" for one of ours).
+    recovery: String,
     /// The backup file the user picked to restore and the chain head it was checked to
     /// end at (what the service must find there too), until confirmed.
     restore_from: Option<(String, [u8; 32])>,
@@ -520,6 +529,10 @@ impl Explorer {
             export_btn: WidgetId::NONE,
             usage: WidgetId::NONE,
             restore_from: None,
+            recovery: String::new(),
+            other: None,
+            other_row: WidgetId::NONE,
+            other_key: WidgetId::NONE,
             id: None,
             rev: 0,
             latest: 0,
@@ -726,6 +739,20 @@ impl Explorer {
                 });
                 b.row()
                     .insets(Insets::new(16, 6, 16, 6))
+                    .spacing(8)
+                    .align_items(Align::Center)
+                    .bind(&mut e.other_row)
+                    .children(|b| {
+                        b.label("That backup was made elsewhere. Its recovery key:").small();
+                        b.text_field("")
+                            .placeholder("XXXX-XXXX-\u{2026}")
+                            .fill()
+                            .on_submit(Msg::OtherBackup)
+                            .bind(&mut e.other_key);
+                        b.button("Open").on_click(Msg::OtherBackup);
+                    });
+                b.row()
+                    .insets(Insets::new(16, 6, 16, 6))
                     .style(PanelStyle::StatusBar)
                     .children(|b| {
                         b.label("").small().dim().fill().bind(&mut e.status);
@@ -739,6 +766,7 @@ impl Explorer {
                     });
             });
         });
+        ui.set_visible(e.other_row, false);
         ui.on_key(|key, m, _| match key {
             Key::Char('n') if m.ctrl => Some(Msg::FocusName),
             Key::Char('u') if m.ctrl => Some(Msg::Share),
@@ -1044,20 +1072,20 @@ impl Explorer {
                 return None;
             }
         };
-        // What is written must be what Restore accepts: the same complete replay.
-        let records = match mbos_client::model::journal::replay(&bytes) {
-            Ok(r) if r.torn == 0 => r.records,
-            _ => {
-                self.say(ui, "Back up failed: the copy did not check out");
-                return None;
-            }
-        };
         let path = backup_path(prefix);
         // Whole or not at all, and on the disk before it is reported.
         if let Err(e) = fs::write_atomic(&path, &bytes) {
             self.say(ui, &format!("Back up failed: cannot write {path} ({e:?})"));
             return None;
         }
+        // What is written must be what Restore accepts: the service, which alone can open
+        // it, reads it back whole.
+        let check = self.client.as_mut()?.check_backup(&path, "");
+        let Ok((_, records, ..)) = check else {
+            let _ = fs::remove_file(&path);
+            self.say(ui, "Back up failed: the copy did not check out");
+            return None;
+        };
         println!(
             "objects: backed up {} records ({} bytes) to {}",
             records,
@@ -1069,25 +1097,44 @@ impl Explorer {
     }
 
     /// Checks the picked file, then asks before replacing everything with it.
-    fn ask_restore_backup(&mut self, ui: &mut Ui<Msg>, path: String) {
-        // Sized first: a file larger than any journal is never loaded.
-        let check = fs::metadata(&path)
-            .ok()
-            .filter(|m| m.len() <= MAX_JOURNAL)
-            .and_then(|_| fs::read(&path).ok())
-            .and_then(|b| mbos_client::model::journal::replay(&b).ok())
-            .filter(|r| r.torn == 0 && r.records > 0);
-        let Some(r) = check else {
+    fn ask_restore_backup(&mut self, ui: &mut Ui<Msg>, path: String, recovery: String) {
+        self.restore_from = None;
+        ui.set_text(self.other_key, "");
+        let check = self
+            .client
+            .as_mut()
+            .map(|c| c.check_backup(&path, &recovery));
+        let elsewhere = check == Some(Err(Failure::Service(ModelError::Conflict)));
+        ui.set_visible(self.other_row, elsewhere);
+        if elsewhere {
+            println!("objects: {} was sealed elsewhere", path);
+            self.say(
+                ui,
+                if recovery.is_empty() {
+                    "Another installation made this backup: type its recovery key"
+                } else {
+                    "Not the recovery key of that backup"
+                },
+            );
+            self.other = Some(path);
+            return ui.focus(self.other_key);
+        }
+        let Some(Ok((head, _, objects, sealed))) = check else {
             println!("objects: {} is not a complete backup", path);
-            self.restore_from = None;
             self.say(ui, "Not a complete MBOS backup: nothing was changed");
             return;
         };
-        let text = format!(
-            "All documents and their history are replaced by the backup's ({} documents). The current documents are backed up to {BACKUPS} first.",
-            r.store.objects.len()
+        let mut text = format!(
+            "All documents and their history are replaced by the backup's ({objects} documents), and so are names and passwords. The current documents are backed up to {BACKUPS} first. When you open Documents again every window closes: save what is open."
         );
-        self.restore_from = Some((path, r.head));
+        if !recovery.is_empty() {
+            text.push_str(" The recovery key will be the backup's. Keep the present one too: the copy made now opens only with it.");
+        }
+        if !sealed {
+            text.push_str(" This backup is not encrypted: the documents stay readable to who has the disk until the administrator logs in again.");
+        }
+        self.restore_from = Some((path, head));
+        self.recovery = recovery;
         self.dialogs.message(
             ui,
             MessageBox::new("Restore this backup?", &text)
@@ -1124,6 +1171,7 @@ impl Explorer {
         let req = Req::RestoreBackup {
             path: path.clone(),
             head,
+            recovery: core::mem::take(&mut self.recovery),
         };
         let Some(Reply::Restored { records }) = self.call(ui, &req) else {
             return;
@@ -1133,7 +1181,7 @@ impl Explorer {
             ui,
             MessageBox::new(
                 "Backup restored",
-                "The document store is starting again from the backup. Open Documents again from the launcher.",
+                "The document store is starting again from the backup. Open Documents again from the launcher and log in: every other window closes then.",
             )
             .icon(Icon::Info)
             .button("Close Documents"),
@@ -2841,7 +2889,15 @@ impl App for Explorer {
                     .filter("MBOS backup", &["mbos"]),
                 Msg::BackupPicked,
             ),
-            Msg::BackupPicked(Some(p)) => self.ask_restore_backup(ui, p),
+            Msg::BackupPicked(Some(p)) => self.ask_restore_backup(ui, p, String::new()),
+            Msg::OtherBackup => {
+                let key = String::from(ui.text(self.other_key).trim());
+                if !key.is_empty()
+                    && let Some(p) = self.other.take()
+                {
+                    self.ask_restore_backup(ui, p, key);
+                }
+            }
             Msg::RestoreAnswer(Some(0)) => self.restore_backup(ui),
             Msg::RestoreAnyway(Some(0)) => self.replace_with_backup(ui),
             Msg::Restored => ui.close(),

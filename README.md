@@ -59,8 +59,8 @@ covered step by step, with expected results, in the **[usage and test manual](do
 
 - Not production software and not a security product: a research prototype.
 - Not its own kernel: it runs on a pinned upstream ARM64 kernel and runtime (vibeOS).
-- Not encrypted: whoever holds the disk image reads it. The compositor is trusted to say who is
-  at the desk.
+- Not a fully encrypted disk: documents and their history are, files in Home are not. The
+  compositor is trusted to say who is at the desk.
 - Not a claim that its individual mechanisms are new. The hypothesis is that integrating them
   into one operating environment gives measurable benefits.
 

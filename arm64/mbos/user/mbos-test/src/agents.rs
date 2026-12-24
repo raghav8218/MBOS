@@ -7,13 +7,14 @@ use alloc::vec::Vec;
 
 use mbos_client::model::agent::What;
 use mbos_client::model::governance::{Content, Draft};
-use mbos_client::model::proto::{LoginReply, LoginRequest, Reply, Request};
+use mbos_client::model::proto::{Reply, Request};
 use mbos_client::model::semantic::{Properties, Reference, Value};
 use mbos_client::model::{Error as E, proto::Pending};
 use mbos_client::outbox;
 use mbos_client::{Asked, Client, Control, Failure};
 use vibe_rt::fs;
 
+use super::sealing::{first_account, window};
 use super::{ANNA, ANNA_PASSWORD, BRUNO, BRUNO_PASSWORD, T, find, refused};
 
 const OUT: &str = "/data/outbox-test";
@@ -59,15 +60,9 @@ fn agent(c: &mut Client, objects: &[(u64, bool)]) -> Option<(u32, Client)> {
 }
 
 pub fn agents(t: &mut T, ctl: &Control) {
-    let first = ctl.bind_login().ok().map(|(h, _notices)| {
-        mbos_client::Login::from_handle(h).call(&LoginRequest::FirstAccount {
-            name: "Anna".into(),
-            password: ANNA_PASSWORD.into(),
-        })
-    });
+    let first = first_account(&mut window(ctl), "Anna", ANNA_PASSWORD);
     let mut a = Client::from_handle(ctl.bind_approver(ANNA).unwrap());
-    let accounts =
-        first == Some(Ok(LoginReply::Ok)) && a.add_account("Bruno", BRUNO_PASSWORD) == Ok(BRUNO);
+    let accounts = first && a.add_account("Bruno", BRUNO_PASSWORD) == Ok(BRUNO);
     let mut b = Client::from_handle(ctl.bind_approver(BRUNO).unwrap());
     let made = (|| {
         let work = a.create("Lavoro", "uno").ok()?.0;

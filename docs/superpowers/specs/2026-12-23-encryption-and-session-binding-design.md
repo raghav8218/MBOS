@@ -1,7 +1,9 @@
 # Encryption at rest and trust in the compositor: options for the owner
 
-Design note only: nothing here is implemented. Both stay open in the threat model until the
-owner chooses.
+**Decided on 2026-12-24 by the owner:** encryption, with the key management left to the
+implementer: option A, with a recovery key, in
+[ADR-0034](../../adr/0034-arm64-journal-encryption.md). Trust in the compositor is accepted
+as it is (section 2): no change. The text below is the note as it was written before.
 
 ## 1. Encryption at rest
 

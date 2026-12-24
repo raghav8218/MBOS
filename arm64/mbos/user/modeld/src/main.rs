@@ -221,6 +221,10 @@ struct Service {
     end: u64,
     /// The journal could not be verified or written back to a known state.
     failed: bool,
+    /// The file is sealed.
+    sealed: bool,
+    /// Which start this is: random (`SessionNotice::start`).
+    start: u64,
     /// The header of a sealed journal nobody has opened since the start (`failed` too).
     locked: Option<Header>,
     /// Wrong passwords since then: nothing can be recorded yet.
@@ -259,6 +263,8 @@ impl Service {
             head: [0; 32],
             end: 0,
             failed: true,
+            sealed: false,
+            start: 0,
             locked: None,
             guesses: 0,
             vault: None,
@@ -285,7 +291,10 @@ impl Service {
                 return s;
             }
         };
+        s.start = u64::from_le_bytes(core::array::from_fn(|i| s.secret[i]))
+            ^ vibe_rt::time::Instant::now().as_nanos();
         if vault::is_sealed(&bytes) {
+            s.sealed = true;
             match Header::decode(&bytes) {
                 Ok((h, _)) => {
                     println!("modeld: the journal is sealed; waiting for a login");
@@ -342,17 +351,19 @@ impl Service {
 
     /// Opens the locked journal with `key`.
     fn unlock(&mut self, key: Key) -> Result<(), Error> {
-        let header = self.locked.take().ok_or(Error::Malformed)?;
+        let header = self.locked.clone().ok_or(Error::Malformed)?;
+        // A read that fails now may not later: still locked.
         let bytes = read_whole(&self.file).map_err(|_| Error::Unavailable)?;
         let opened = vault::open(&bytes, &key).map_err(|c| {
             damaged(&c);
+            self.locked = None;
             Error::Unavailable
         })?;
         drop(bytes);
         if !self.serve(opened.replay, opened.valid, opened.torn) {
             return Err(Error::Unavailable);
         }
-        self.vault = Some(Vault { header, key });
+        (self.locked, self.vault) = (None, Some(Vault { header, key }));
         Ok(())
     }
 
@@ -387,10 +398,12 @@ impl Service {
             }
             None => None,
         };
-        if made.len() as u64 > MAX_JOURNAL {
+        // As `journal_room`: what is kept for logins stays free.
+        if made.len() as u64 + mbos_model::RESERVED > MAX_JOURNAL {
             return Err(Error::Exhausted);
         }
         self.replace(&made)?;
+        self.sealed = true;
         // From here on the old file is gone: without the new one nothing can be served.
         self.failed = true;
         match File::model_store(&self.resource) {
@@ -414,15 +427,25 @@ impl Service {
         // Keep the active journal untouched until a complete staging file is durable.
         let staged = File::model_stage(&self.resource).map_err(|_| Error::Unavailable)?;
         // Bounded chunks also give crash tests an observable in-progress write boundary.
+        let mut written = Ok(());
         for (i, chunk) in bytes.chunks(CHUNK).enumerate() {
-            staged
-                .write_all_at(chunk, (i * CHUNK) as u64)
-                .map_err(|_| Error::Unavailable)?;
+            written = staged.write_all_at(chunk, (i * CHUNK) as u64);
+            if written.is_err() {
+                break;
+            }
             if i == 0 {
                 println!("modeld: restore staging write started");
             }
         }
-        staged.sync_all().map_err(|_| Error::Unavailable)?;
+        if written.and_then(|()| staged.sync_all()).is_err() {
+            // What was written would keep the disk full for everyone.
+            let emptied = staged.set_len(0).and_then(|()| staged.sync_all());
+            println!(
+                "modeld: no room to write the journal again; nothing changed ({:?})",
+                emptied
+            );
+            return Err(Error::Exhausted);
+        }
         drop(staged);
         println!("modeld: restore staging durable");
         println!("modeld: restore publishing");
@@ -571,8 +594,8 @@ impl Service {
     /// Whether the whole journal belongs to one person: a backup or restore otherwise hands
     /// every person's documents to whoever runs it (C1).
     fn one_person(&self) -> bool {
-        // Locked, it is not known.
-        self.locked.is_none() && self.store.acl.accounts.len() <= 1
+        // Sealed and not opened, it is not known.
+        !(self.failed && self.sealed) && self.store.acl.accounts.len() <= 1
     }
 
     fn backup(&self, who: Who, offset: u64) -> Result<Reply, Error> {
@@ -875,11 +898,12 @@ impl Service {
                 recovery,
             } => return self.restore_backup(s, path, head, recovery),
             Request::CheckBackup { path, recovery } => {
-                let (_, r) = self.read_backup(s, path, recovery)?;
+                let (bytes, r) = self.read_backup(s, path, recovery)?;
                 return Ok(Reply::Checked {
                     head: r.head,
                     records: r.records,
                     objects: r.store.objects.len() as u64,
+                    sealed: vault::is_sealed(&bytes),
                 });
             }
             _ => {}
@@ -2465,6 +2489,22 @@ impl Service {
         (refused(delay), None)
     }
 
+    /// A session on a journal that stays in the clear, and says so.
+    fn unsealed(&mut self, principal: u32) -> LoginAnswer {
+        match self.session(principal) {
+            (LoginReply::Ok, notice) => (LoginReply::Unsealed, notice),
+            other => other,
+        }
+    }
+
+    /// Whether the journal in the clear has room to be sealed.
+    fn sealable(&self) -> bool {
+        read_whole(&self.file)
+            .ok()
+            .and_then(|b| vault::sealed_len(&b))
+            .is_some_and(|n| n as u64 + mbos_model::RESERVED <= MAX_JOURNAL)
+    }
+
     /// Seals the journal as offered, then begins the session.
     fn sealed(&mut self, o: Offer) -> LoginAnswer {
         self.why = ("system".into(), Default::default());
@@ -2472,6 +2512,7 @@ impl Service {
         if self.vault.is_some() || (o.account.is_some() && self.store.acl.enforced()) {
             return (LoginReply::Failed(Error::Denied), None);
         }
+        let before = o.account.is_none();
         let rec = o.account.map(|change| Record {
             stamp: None,
             principal: SYSTEM,
@@ -2481,6 +2522,11 @@ impl Service {
             Ok(()) => {
                 println!("modeld: the journal is sealed from now on");
                 self.session(o.principal)
+            }
+            // A person who could log in until now still can.
+            Err(e) if before && !self.failed => {
+                println!("modeld: the journal could not be sealed ({:?})", e);
+                self.unsealed(o.principal)
             }
             Err(e) => (LoginReply::Failed(e), None),
         }
@@ -2531,6 +2577,7 @@ impl Service {
                 }
             }
             Step::Seal(mut header, principal, account) => {
+                let before = account.is_none();
                 let made = Key::new(&mut random).and_then(|key| {
                     header.put(principal, &hash, &key, &mut random)?;
                     let written = header.add_recovery(&key, &mut random)?;
@@ -2543,7 +2590,7 @@ impl Service {
                             account,
                             principal,
                         });
-                        Begun::Answer((LoginReply::Recovery { key }, None))
+                        Begun::Answer((LoginReply::Recovery { key, before }, None))
                     }
                     Err(e) => answer(e),
                 }
@@ -2558,6 +2605,10 @@ impl Service {
                     // A person from before journals were sealed gets their place now.
                     Some(v) if !v.header.has(p) => {
                         Begun::Hash(opening(&v.header, &name, password, Step::Slot(p)))
+                    }
+                    None if self.store.acl.is_admin(p) && !self.sealable() => {
+                        println!("modeld: too many records to seal the journal");
+                        Begun::Answer(self.unsealed(p))
                     }
                     None if self.store.acl.is_admin(p) => match Header::new(&mut random) {
                         Ok(h) => Begun::Hash(opening(&h.clone(), &name, password, {
@@ -2729,6 +2780,7 @@ impl Service {
                 principal,
                 name: a.name.clone(),
                 admin: a.admin,
+                start: self.start,
             }),
         )
     }
@@ -3282,9 +3334,9 @@ fn main() {
     };
     let mut jobs = 0;
     let mut svc = Service::open(file, store);
-    if svc.locked.is_some() {
+    if svc.sealed {
         // The launcher may believe that someone is still logged in (`Control::locked`).
-        let _ = control.write(b"locked", &mut Vec::new());
+        let _ = control.write(&svc.start.to_le_bytes(), &mut Vec::new());
     }
     let mut conns: Vec<Conn> = Vec::new();
     let mut items = Vec::new();

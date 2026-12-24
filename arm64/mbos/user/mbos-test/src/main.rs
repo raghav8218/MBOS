@@ -2459,6 +2459,7 @@ fn main() -> i32 {
     match phase {
         "seal" => sealing::seal(&mut t, &ctl),
         "seal-again" => sealing::seal_again(&mut t, &ctl),
+        "seal-full" => sealing::full(&mut t, &ctl),
         "seal-crash" => sealing::crash(&ctl),
         "seal-verify" => sealing::crash_verify(&mut t, &ctl),
         "recovery" => sealing::recovery(&mut t, &ctl),

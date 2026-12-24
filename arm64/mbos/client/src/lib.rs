@@ -103,17 +103,18 @@ impl Control {
         Ok((client.into_handle().duplicate(CLIENT_RIGHTS)?, notices))
     }
 
-    /// Whether the service has started since this was last asked with its journal sealed: no
-    /// person is logged in any more, whatever the launcher believes (ADR-0034).
-    pub fn locked(&self) -> bool {
-        let mut any = false;
+    /// The start of the service, if it has said since this was last asked that its journal is
+    /// sealed and nobody has opened it (ADR-0034). A session of another start
+    /// ([`model::proto::SessionNotice::start`]) is over.
+    pub fn locked(&self) -> Option<u64> {
+        let mut last = None;
         let (mut buf, mut hs) = (Vec::new(), Vec::new());
         while self.0.read(&mut buf, &mut hs).is_ok() {
-            any = true;
+            last = buf.as_slice().try_into().ok().map(u64::from_le_bytes);
             buf.clear();
             hs.clear();
         }
-        any
+        last
     }
 
     /// The person's session ended: recorded by the service, then revoked.
@@ -804,13 +805,14 @@ impl Client {
         }
     }
 
-    /// The chain head, records and documents of the backup at `path`, read by the service.
+    /// The chain head, records and documents of the backup at `path`, and whether it is
+    /// sealed, read by the service.
     /// `Conflict`: it was sealed elsewhere and `recovery` is not its recovery key.
     pub fn check_backup(
         &mut self,
         path: &str,
         recovery: &str,
-    ) -> core::result::Result<([u8; 32], u64, u64), Failure> {
+    ) -> core::result::Result<([u8; 32], u64, u64, bool), Failure> {
         match self.call(&Request::CheckBackup {
             path: path.into(),
             recovery: recovery.into(),
@@ -819,7 +821,8 @@ impl Client {
                 head,
                 records,
                 objects,
-            } => Ok((head, records, objects)),
+                sealed,
+            } => Ok((head, records, objects, sealed)),
             _ => Err(Failure::Protocol),
         }
     }

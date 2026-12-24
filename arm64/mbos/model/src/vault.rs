@@ -277,6 +277,18 @@ pub struct Opened {
     pub torn: u64,
 }
 
+/// How long `plain`, a whole journal in the clear, is once sealed, a header with one person
+/// and a recovery key included. `None` if it is not whole.
+pub fn sealed_len(plain: &[u8]) -> Option<usize> {
+    let (mut rest, mut n) = (plain, 1024 + plain.len());
+    while !rest.is_empty() {
+        let len = u32::from_le_bytes(*rest.first_chunk::<4>()?) as usize;
+        rest = rest.get(journal::HEADER + len..)?;
+        n += FRONT + TAG;
+    }
+    Some(n)
+}
+
 /// Opens and replays the sealed journal `file`. An interrupted last append is reported;
 /// anything else that is not exactly what was written is `Corrupt`.
 pub fn open(file: &[u8], key: &Key) -> Result<Opened, Corrupt> {
@@ -338,8 +350,9 @@ pub fn open(file: &[u8], key: &Key) -> Result<Opened, Corrupt> {
         ..c
     })?;
     let valid = place(replay.valid);
-    // A sealed frame is whole or not there: inside one nothing is left half written.
-    if ends.iter().all(|e| e.0 != replay.valid) {
+    // A sealed frame is whole or not there: inside one nothing is left half written. And no
+    // journal was ever sealed without records.
+    if replay.records == 0 || ends.iter().all(|e| e.0 != replay.valid) {
         return Err(bad(valid as usize));
     }
     Ok(Opened {
@@ -467,6 +480,7 @@ mod tests {
             let w = word.as_bytes();
             assert!(!s.file.windows(w.len()).any(|x| x == w), "{word}");
         }
+        assert!((s.file.len()..s.file.len() + 1024).contains(&sealed_len(&plain(3)).unwrap()));
         let (h, start) = Header::decode(&s.file).unwrap();
         assert_eq!((&h, start), (&s.header, s.start));
         let (p, key) = h.open(&kek(&h, "aNNA", "anna-password")).unwrap();
@@ -542,9 +556,13 @@ mod tests {
         }
         // Cut anywhere, what is left is a prefix of what was acknowledged.
         for n in s.start..s.file.len() {
-            let o = open(&s.file[..n], &s.key).unwrap();
+            let first = s.start + (s.file.len() - s.start) / 3;
+            let Ok(o) = open(&s.file[..n], &s.key) else {
+                assert!(n < first, "cut at {n}");
+                continue;
+            };
             assert_eq!(o.valid + o.torn, n as u64);
-            assert!(o.replay.records < 3);
+            assert!(n >= first && (1..3).contains(&o.replay.records));
         }
         for n in 0..s.start {
             assert!(open(&s.file[..n], &s.key).is_err());

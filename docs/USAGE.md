@@ -77,9 +77,15 @@ the accounts are encrypted on the disk; files in Home, exports included, are not
 - **Password lost…** in the Log in window takes the recovery key (capitals, dashes and spaces do
   not matter) and a new password for the administrator. If every password and the recovery
   key are lost, so are the documents.
+- It protects a disk from who has no password. It does not protect persons from each other
+  outside MBOS: with the disk image and any one account's password all documents can be opened.
+- Backups made before the disk was encrypted are not: delete them from `/data/home/Backups`.
+- After the service restarted, starting a program that uses documents closes every window
+  before the login: save open files first.
 - **Backups** (Ctrl+B) are encrypted with the same key. To restore one on another
   installation choose it with Restore Backup…: a field asks for the recovery key of the installation
-  that made it. Afterwards the names, passwords and recovery key are the ones of the backup.
+  that made it. Afterwards the names, passwords and recovery key are the ones of the backup. Keep the former
+  recovery key as well: the copy made just before the restore opens only with it.
 
 Tests: `model-test.py` phases `seal` to `before-last` (power cuts while a password changes, a
 damaged file, a backup carried elsewhere, a disk from before); desktop e2e screenshots mbos-16b,

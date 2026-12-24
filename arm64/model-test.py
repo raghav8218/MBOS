@@ -269,6 +269,12 @@ for i, marker in enumerate(["modeld: restore staging write started", "modeld: re
     check("MBOS MODEL SEAL-VERIFY PASS" in log and (state == "NEW" or i < 4), f"seal cut {i}: one password works ({state})")
     os.remove(img)
 img = kept
+img = os.path.join(out, "sealed-full.img")
+shutil.copyfile(kept, img)
+text = phase("seal-full")
+check("modeld: no room to write the journal again; nothing changed (Ok" in text, "seal full: the partial copy was dropped")
+os.remove(img)
+img = kept
 # Damage to a sealed journal: refused whole, whoever logs in.
 b = bytearray(journal_bytes())
 b[len(b) // 2] ^= 1

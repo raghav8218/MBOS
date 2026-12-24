@@ -631,11 +631,12 @@ pub enum Reply {
     Restored {
         records: u64,
     },
-    /// A complete backup: its chain head, records and documents.
+    /// A complete backup: its chain head, records and documents, and whether it is sealed.
     Checked {
         head: [u8; 32],
         records: u64,
         objects: u64,
+        sealed: bool,
     },
     /// `(person, name, edit)` for each share of the object.
     Shares(Vec<(u32, String, bool)>),
@@ -1690,8 +1691,13 @@ impl Reply {
                 head,
                 records,
                 objects,
+                sealed,
             } => {
-                w.u8(40).bytes(head).u64(*records).u64(*objects);
+                w.u8(40)
+                    .bytes(head)
+                    .u64(*records)
+                    .u64(*objects)
+                    .u8(*sealed as u8);
             }
             Reply::Shares(v) | Reply::Accounts(v) => {
                 w.u8(if matches!(self, Reply::Shares(_)) {
@@ -1890,6 +1896,7 @@ impl Reply {
                 head: r.bytes(32)?.try_into().map_err(|_| Error::Malformed)?,
                 records: r.u64()?,
                 objects: r.u64()?,
+                sealed: flag(r.u8()?)?,
             },
             kind @ (21 | 22) => {
                 let n = count(&mut r)?;
@@ -2259,9 +2266,13 @@ pub enum LoginReply {
     Ok,
     /// Documents are about to be sealed for the first time: this key opens them if every
     /// password is lost. It is told once; answer [`LoginRequest::Kept`].
+    /// `before`: there were documents in the clear.
     Recovery {
         key: String,
+        before: bool,
     },
+    /// Logged in, but the documents, in the clear until now, could not be sealed.
+    Unsealed,
     /// Wrong name or password, or not yet: `wait_s` seconds before the next try is checked
     /// (0: may try again now). Never says which.
     Refused {
@@ -2324,7 +2335,8 @@ impl LoginReply {
             LoginReply::Failed(e) => w
                 .u8(4)
                 .u8(ERRORS.iter().position(|x| x == e).unwrap_or(0) as u8),
-            LoginReply::Recovery { key } => w.u8(5).str(key),
+            LoginReply::Recovery { key, before } => w.u8(5).str(key).u8(*before as u8),
+            LoginReply::Unsealed => w.u8(6),
         };
         w.0
     }
@@ -2339,7 +2351,9 @@ impl LoginReply {
             },
             5 => LoginReply::Recovery {
                 key: r.str(MAX_NAME)?,
+                before: flag(r.u8()?)?,
             },
+            6 => LoginReply::Unsealed,
             2 => LoginReply::Ok,
             3 => LoginReply::Refused { wait_s: r.u32()? },
             4 => LoginReply::Failed(*ERRORS.get(r.u8()? as usize).ok_or(Error::Malformed)?),
@@ -2357,12 +2371,17 @@ pub struct SessionNotice {
     pub principal: u32,
     pub name: String,
     pub admin: bool,
+    /// Which start of the service this is: as in the message that a later one is locked.
+    pub start: u64,
 }
 
 impl SessionNotice {
     pub fn encode(&self) -> Vec<u8> {
         let mut w = Writer::default();
-        w.u32(self.principal).str(&self.name).u8(self.admin as u8);
+        w.u32(self.principal)
+            .str(&self.name)
+            .u8(self.admin as u8)
+            .u64(self.start);
         w.0
     }
 
@@ -2372,6 +2391,7 @@ impl SessionNotice {
             principal: r.u32()?,
             name: r.str(crate::acl::MAX_PERSON)?,
             admin: flag(r.u8()?)?,
+            start: r.u64()?,
         };
         r.end()?;
         if n.principal == 0 || n.principal == crate::SYSTEM {
@@ -2688,6 +2708,7 @@ mod tests {
                 head: [7; 32],
                 records: 3,
                 objects: 2,
+                sealed: true,
             },
             Reply::History {
                 id: 1,
@@ -3252,7 +3273,9 @@ mod semantic_wire_tests {
             },
             LoginReply::Recovery {
                 key: "AB-CD".into(),
+                before: true,
             },
+            LoginReply::Unsealed,
             LoginReply::Ok,
             LoginReply::Refused { wait_s: 30 },
             LoginReply::Failed(Error::Denied),
@@ -3263,12 +3286,14 @@ mod semantic_wire_tests {
             principal: 1001,
             name: "Laura".into(),
             admin: false,
+            start: 7,
         };
         assert_eq!(SessionNotice::decode(&n.encode()), Ok(n));
         let system = SessionNotice {
             principal: crate::SYSTEM,
             name: "x".into(),
             admin: true,
+            start: 7,
         };
         assert_eq!(
             SessionNotice::decode(&system.encode()),

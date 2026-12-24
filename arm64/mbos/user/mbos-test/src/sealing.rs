@@ -35,7 +35,7 @@ fn state(l: &mut Login) -> (bool, bool) {
 fn first(l: &mut Login, name: &str, password: &str) -> Option<String> {
     let (name, password) = (name.into(), password.into());
     match l.call(&LoginRequest::FirstAccount { name, password }) {
-        Ok(LoginReply::Recovery { key }) => Some(key),
+        Ok(LoginReply::Recovery { key, .. }) => Some(key),
         _ => None,
     }
 }
@@ -108,7 +108,8 @@ pub fn seal(t: &mut T, ctl: &Control) {
     t.check(
         written
             && sealed(BACKUP)
-            && checked.is_ok_and(|(_, records, objects)| records > 20 && objects == 10),
+            && checked
+                .is_ok_and(|(_, records, objects, sealed)| records > 20 && objects == 10 && sealed),
         "a backup is sealed, and the service opens it",
     );
     let cut = "/data/cut.mbos";
@@ -234,6 +235,39 @@ pub fn recovery_again(t: &mut T, ctl: &Control) {
     );
 }
 
+/// With no room for a second copy of the journal a password does not change, and everyone
+/// goes on.
+pub fn full(t: &mut T, ctl: &Control) {
+    const FILL: &str = "/data/fill";
+    let mut l = window(ctl);
+    let opened = login(&mut l, "Bruno", BRUNO_NEW) == Some(LoginReply::Ok);
+    let mut b = Client::from_handle(ctl.bind(BRUNO, true).unwrap());
+    let large = "x".repeat(1024 * 1024);
+    let grown = (0..4).all(|i| b.create(&alloc::format!("Grande {i}"), &large).is_ok());
+    let _ = fs::create_dir(FILL);
+    let mut n = 0;
+    while n < 1000 && fs::write(&alloc::format!("{FILL}/{n}"), large.as_bytes()).is_ok() {
+        n += 1;
+    }
+    let _ = fs::remove_file(&alloc::format!("{FILL}/{n}"));
+    let _ = (0..2)
+        .map(|i| fs::remove_file(&alloc::format!("{FILL}/{i}")))
+        .count();
+    t.check(
+        opened && grown && n > 4,
+        "a large journal, a nearly full disk",
+    );
+    t.check(
+        b.change_password(BRUNO_NEW, BRUNO_PASSWORD) == Err(Failure::Service(E::Exhausted)),
+        "a change of password finds no room",
+    );
+    t.check(
+        (0..3).all(|i| b.create(&alloc::format!("Dopo {i}"), SECRET).is_ok())
+            && login(&mut l, "Bruno", BRUNO_NEW) == Some(LoginReply::Ok),
+        "what it wrote is gone: others write and log in",
+    );
+}
+
 /// Changes Bruno's password while the host cuts the power.
 pub fn crash(ctl: &Control) {
     let mut l = window(ctl);
@@ -278,7 +312,7 @@ pub fn elsewhere(t: &mut T, ctl: &Control) {
         c.check_backup(BACKUP, "") == conflict && c.check_backup(BACKUP, "0000") == conflict,
         "without the recovery key it stays shut",
     );
-    let Ok((head, records, _)) = c.check_backup(BACKUP, &key) else {
+    let Ok((head, records, ..)) = c.check_backup(BACKUP, &key) else {
         return t.check(false, "with it, it opens");
     };
     let restore = |c: &mut Client, recovery: &str| {
@@ -295,7 +329,7 @@ pub fn elsewhere(t: &mut T, ctl: &Control) {
     );
     let locked = (0..100).any(|_| {
         sleep(Duration::from_millis(100));
-        ctl.locked()
+        ctl.locked().is_some()
     });
     t.check(locked, "the launcher is told that the documents are locked");
     let mut l = window(ctl);
@@ -316,12 +350,16 @@ pub fn elsewhere(t: &mut T, ctl: &Control) {
 pub fn before(t: &mut T, ctl: &Control) {
     let mut l = window(ctl);
     t.check(state(&mut l) == (true, false), "an open journal is served");
+    // That journal ends in failed logins: the wait they earned holds.
+    if let Some(LoginReply::Refused { wait_s }) = login(&mut l, "Bruno", BRUNO_NEW) {
+        sleep(Duration::from_secs(wait_s as u64 + 1));
+    }
     t.check(
         login(&mut l, "Bruno", BRUNO_NEW) == Some(LoginReply::Ok),
         "a person who is not the administrator logs in as before",
     );
     let key = match login(&mut l, "Anna", ANNA_PASSWORD) {
-        Some(LoginReply::Recovery { key }) => key,
+        Some(LoginReply::Recovery { key, .. }) => key,
         _ => return t.check(false, "the administrator is told a recovery key"),
     };
     t.check(

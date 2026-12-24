@@ -138,7 +138,7 @@ impl LoginApp {
         let (title, hint, what, button) = match page {
             Page::First => (
                 "Create the first account",
-                "This person administers the computer: adds others, never reads their documents.",
+                "This person administers the computer and adds others.",
                 "Name",
                 "Create account",
             ),
@@ -205,7 +205,7 @@ impl LoginApp {
     }
 
     /// The recovery key, once.
-    fn show_key(&mut self, ui: &mut Ui<Msg>, key: &str) {
+    fn show_key(&mut self, ui: &mut Ui<Msg>, key: &str, before: bool) {
         // Two lines of four groups.
         let (one, two) = key.split_at_checked(20).unwrap_or((key, ""));
         ui.rebuild(self.body, |b| {
@@ -216,6 +216,10 @@ impl LoginApp {
                 "From now on your documents are encrypted on the disk (files in Home are not). If every password is lost, only this key opens them. It is shown this once.",
             )
             .wrap();
+            if before {
+                b.label("Backups made before are not encrypted: delete them from Backups in Home.")
+                    .wrap();
+            }
             b.label("Keep it on paper, away from this computer: who has it and the disk can read everything.")
                 .dim()
                 .wrap();
@@ -260,15 +264,27 @@ impl LoginApp {
     fn send(&mut self, ui: &mut Ui<Msg>, req: LoginRequest) {
         let Some(l) = self.login.as_mut() else { return };
         ui.set_text(self.status, "Checking\u{2026}");
+        let kept = req == LoginRequest::Kept;
         let text = match l.call(&req) {
             Ok(LoginReply::Ok) => return ui.close(),
-            Ok(LoginReply::Recovery { key }) => return self.show_key(ui, &key),
+            Ok(LoginReply::Recovery { key, before }) => return self.show_key(ui, &key, before),
             Ok(LoginReply::Refused { wait_s: 0 }) if self.page == Page::Lost => {
                 String::from("Not the recovery key.")
             }
             Ok(LoginReply::Refused { wait_s: 0 }) => String::from("Wrong name or password."),
             Ok(LoginReply::Refused { wait_s }) => {
                 format!("Too many attempts: try again in {wait_s} s.")
+            }
+            Ok(LoginReply::Unsealed) => String::from(
+                "You are logged in, but there is no room to encrypt the documents: they stay readable to who has the disk. Delete large files in Home, then log in again.",
+            ),
+            Ok(_) | Err(_) if kept => {
+                // Nothing was done, and the key shown opens nothing.
+                self.show(ui, self.page);
+                String::from("Nothing was encrypted or created: that key is not valid. Try again.")
+            }
+            Ok(LoginReply::Failed(E::Malformed)) if self.page == Page::Lost => {
+                String::from("A password of 8 to 128 bytes.")
             }
             Ok(LoginReply::Failed(E::Malformed)) => {
                 String::from("A name of 1 to 32 bytes, and a password of 8 to 128 bytes.")

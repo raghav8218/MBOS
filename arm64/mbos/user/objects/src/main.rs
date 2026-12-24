@@ -1081,7 +1081,7 @@ impl Explorer {
         // What is written must be what Restore accepts: the service, which alone can open
         // it, reads it back whole.
         let check = self.client.as_mut()?.check_backup(&path, "");
-        let Ok((_, records, _)) = check else {
+        let Ok((_, records, ..)) = check else {
             let _ = fs::remove_file(&path);
             self.say(ui, "Back up failed: the copy did not check out");
             return None;
@@ -1119,16 +1119,19 @@ impl Explorer {
             self.other = Some(path);
             return ui.focus(self.other_key);
         }
-        let Some(Ok((head, _, objects))) = check else {
+        let Some(Ok((head, _, objects, sealed))) = check else {
             println!("objects: {} is not a complete backup", path);
             self.say(ui, "Not a complete MBOS backup: nothing was changed");
             return;
         };
         let mut text = format!(
-            "All documents and their history are replaced by the backup's ({objects} documents). The current documents are backed up to {BACKUPS} first."
+            "All documents and their history are replaced by the backup's ({objects} documents), and so are names and passwords. The current documents are backed up to {BACKUPS} first. When you open Documents again every window closes: save what is open."
         );
         if !recovery.is_empty() {
-            text.push_str(" Afterwards the names, passwords and recovery key are the backup's.");
+            text.push_str(" The recovery key will be the backup's. Keep the present one too: the copy made now opens only with it.");
+        }
+        if !sealed {
+            text.push_str(" This backup is not encrypted: the documents stay readable to who has the disk until the administrator logs in again.");
         }
         self.restore_from = Some((path, head));
         self.recovery = recovery;
@@ -1178,7 +1181,7 @@ impl Explorer {
             ui,
             MessageBox::new(
                 "Backup restored",
-                "The document store is starting again from the backup. Open Documents again from the launcher.",
+                "The document store is starting again from the backup. Open Documents again from the launcher and log in: every other window closes then.",
             )
             .icon(Icon::Info)
             .button("Close Documents"),
@@ -2889,7 +2892,9 @@ impl App for Explorer {
             Msg::BackupPicked(Some(p)) => self.ask_restore_backup(ui, p, String::new()),
             Msg::OtherBackup => {
                 let key = String::from(ui.text(self.other_key).trim());
-                if let Some(p) = self.other.take().filter(|_| !key.is_empty()) {
+                if !key.is_empty()
+                    && let Some(p) = self.other.take()
+                {
                     self.ask_restore_backup(ui, p, key);
                 }
             }

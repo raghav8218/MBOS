@@ -17,7 +17,8 @@ with the run of each commit.
   patches in `arm64/patches`. vibeOS calls itself a demonstration and says its cryptography
   was never audited.
 - **Not a fully encrypted disk.** Documents, their history and the accounts are encrypted
-  with a key that a password or the recovery key opens. Files in Home are not, exports and the
+  with a key that any person's password or the recovery key opens: with the disk, one person
+  can read everyone's. Files in Home are not, exports and the
   Outbox included. The cryptography was not audited, and guessing a weak password is not
   made hard enough by anything here.
 - **Not free of trust in the compositor.** It tells the model service which person is at the

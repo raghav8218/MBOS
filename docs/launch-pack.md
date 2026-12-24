@@ -163,3 +163,38 @@ What success looks like in week one, in order: the demo path completed by
 strangers without help, challenge-suite attempts or issues from people the
 owner does not know, and only then stars. If the demo path breaks for
 strangers, fixing that outranks every other item in this pack.
+
+## 5. Audit of the landing experience (2026-12-24)
+
+Commit `35a2403`, a stranger's path: clean clone, empty toolchain directory, README followed to
+the letter. Host: x86-64 Linux, 2 CPUs, QEMU 8.2.2 without hardware acceleration, a data-centre
+connection. Keyboard and mouse were injected through QEMU, the screens inspected; nobody sat in
+front of it, so reading and hesitating are not in the times.
+
+| Step | Time | Download or disk |
+|---|---|---|
+| Clone with submodule | 2 s | 73 MB on disk |
+| Rust toolchain, installed by the first build | 20 s | 2.0 GB on disk |
+| `bash arm64/run.sh --thread-demo` until the desktop | 221 s | one command, nothing asked |
+| Documents, first account, recovery key, first document | 19 s | |
+| **Total** | **about 4 min 25 s** | git, rustup and QEMU to install first |
+
+Where a newcomer stops, worst first:
+
+1. **No way to try it without compiling.** No release is published: the files are built and
+   checksummed, not signed ([RELEASING](RELEASING.md)). Rebuilding them gave the digests in the
+   [ROADMAP](ROADMAP.md).
+2. **The release files did not carry the demo.** `boot.sh` opened the Italian guide; the kitchen
+   thread this pack is built on needed the source tree and the toolchain.
+3. **The demo did not contain the story.** No document had an amount, nothing pinned the budget,
+   there was no report and no contract. The storyboard could not be filmed.
+4. **The recovery key was not in the README.** It is shown once, and losing it can lose the
+   documents. The first account was half a sentence.
+5. **Nothing moves on the page.** Text only, above the fold and below.
+6. **"Ctrl+G impact view" is not what the screen shows.** Ctrl+G opens the Thread view: what a
+   document rests on and what depends on it. The impact is in Details and in the question asked
+   before a change. The Thread view has an **Impact** button that is disabled.
+7. **The demo's texts are Italian**, the interface is English. Not said anywhere.
+8. **The numbers of this pack were one milestone old** (147, 151, 709: before encryption).
+9. **`master` was red**: the last ARM64 run failed in the job that tests the unmodified upstream,
+   on a timing check of its scheduler. The job that tests MBOS was green.

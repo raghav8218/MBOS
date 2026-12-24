@@ -77,12 +77,15 @@ Needs QEMU 8 or later (`qemu-system-aarch64`). Put the files in one directory, t
 
 ```sh
 sha256sum -c SHA256SUMS        # macOS: shasum -a 256 -c SHA256SUMS
-bash boot.sh
+bash boot.sh --demo            # the synthetic kitchen renovation of the README
+bash boot.sh                   # or an empty start, with the built-in guide
 ```
 
-The first start formats a blank `mbos-data.img` and adds the guide. Open **Documents**, create
-the first account and write down the recovery key. The synthetic kitchen renovation of the README needs the source tree:
-`bash arm64/run.sh --thread-demo`.
+The first start formats a blank data disk (`mbos-demo-data.img` or `mbos-data.img`) in the
+current directory. Open **Documents** and create the first account: any name and password.
+
+**Then write down the recovery key.** It is shown once. Without it and without any password the
+documents are lost.
 
 ## Files
 
@@ -90,6 +93,7 @@ the first account and write down the recovery key. The synthetic kitchen renovat
 |---|---|
 | `mbos-…-kernel.bin` | vibeOS kernel with MBOS patches |
 | `mbos-…-system.img` | programs, fonts, guide |
+| `mbos-…-demo.img` | the same programs, the kitchen renovation in place of the guide |
 | `boot.sh` | the QEMU command |
 | `mbos-….spdx.json` | what is inside, SPDX 2.3 |
 | `LICENSES.txt` | MBOS Apache-2.0, vibeOS MIT, fonts OFL-1.1, Rust libraries |

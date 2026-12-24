@@ -41,19 +41,39 @@ impact(budget)   =   [report]
 
 ## Try it
 
-MBOS runs as an ARM64 desktop on a pinned [vibeOS](docs/ARM64_INTEGRATION.md) in QEMU. On macOS
-(Apple Silicon or Intel, QEMU from Homebrew or MacPorts) or Linux, with
-[Rust](https://rustup.rs):
+MBOS runs as an ARM64 desktop in [QEMU](https://www.qemu.org/download/) 8 or later, on macOS or
+Linux. Nothing to compile: install QEMU (`brew install qemu`, or
+`apt install qemu-system-arm qemu-system-gui`), then paste this in a terminal. It downloads
+about 35 MB, checks every file and boots:
+
+```sh
+mkdir mbos && cd mbos && v=v0.5.0-research.1
+curl -fL --remote-name-all "https://github.com/timetravel0/MBOS/releases/download/$v/"{SHA256SUMS,boot.sh,LICENSES.txt,RELEASE_NOTES.md,"mbos-$v-arm64.spdx.json","mbos-$v-arm64-"{kernel.bin,system.img,demo.img}} &&
+  shasum -a 256 -c SHA256SUMS && bash boot.sh --demo
+```
+
+If this answers 404, that release is not on the
+[Releases page](https://github.com/timetravel0/MBOS/releases) yet: build from source, below.
+
+1. Open **Documents** from the launcher (bottom left).
+2. **Create the first account** when asked: any name, any password of 8 characters or more.
+3. **Write down the recovery key. It is shown once.** Without it and without the password the
+   documents cannot be opened again.
+4. A synthetic kitchen renovation is loaded, with texts in Italian. Press **Ctrl+G** to see what
+   the selected document rests on and what depends on it.
+5. Close that window, select **Budget cucina**, click its field `importo` in Details, write
+   60000 and press **Set**: before saving, MBOS names the documents that follow the budget.
+
+Each step, and every other feature, is in the **[usage and test manual](docs/USAGE.md)** with its
+expected result.
+
+**From source** (git and [Rust](https://rustup.rs) too; about 2 GB of toolchain, then a build of a
+few minutes the first time):
 
 ```sh
 git clone --recurse-submodules https://github.com/timetravel0/MBOS.git && cd MBOS
 bash arm64/run.sh --thread-demo
 ```
-
-Open **Documents** from the launcher and create the first account when asked (a throwaway name
-and password): a synthetic kitchen-renovation thread is loaded. Press
-**Ctrl+G** to see what the selected document rests on and what depends on it. Every feature is
-covered step by step, with expected results, in the **[usage and test manual](docs/USAGE.md)**.
 
 ## What MBOS is not (yet)
 

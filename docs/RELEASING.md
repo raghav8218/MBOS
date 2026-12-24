@@ -12,7 +12,7 @@ bash arm64/release/build.sh v0.5.0-research.1
 
 Needs git, rustup (the toolchain is pinned and installed by it) and python3. Two copies of the
 commit are staged in different directories and built from nothing; the script fails unless
-kernel and system image are the same bytes. Expected: `two builds, same bytes: kernel.bin system.img`,
+kernel, system image and demo image are the same bytes. Expected: `two builds, same bytes: kernel.bin system.img demo.img`,
 then the digests and the commands of step 3. The files are in `dist/VERSION`.
 
 The system image depends on the commit, the pinned vibeOS and the pinned toolchain. By default the upstream
@@ -35,8 +35,9 @@ digests on your machine with those of the release before signing.
 | **I have written it down** | Documents with the guide, nine documents |
 | New document, text, Ctrl+S in the Editor | revision 2 in Documents |
 | Close QEMU, `bash boot.sh` again, Documents | "The documents are locked until someone logs in"; after the login the document and its history |
-| `bash arm64/run.sh --thread-demo` in the clone, Documents, first account | the kitchen thread, seven documents, **Decisioni cucina** selected |
-| **Ctrl+G** | sources on the left, **Budget cucina** and **Ordine lavori** on the right, **Verbale riunione** pinned at revision 2 |
+| `bash boot.sh --demo`, Documents, first account | a second data disk, `mbos-demo-data.img`; the kitchen thread, nine documents, **Decisioni cucina** selected |
+| **Ctrl+G** | sources on the left; on the right **Budget cucina**, **Ordine lavori** and **Relazione lavori** live, **Verbale riunione** and **Contratto impresa** pinned at revision 2 |
+| **Budget cucina**, field `importo` to 60000, **Set** | a question that names Ordine lavori and Relazione lavori; then revision 3; Contratto impresa still pinned at revision 2 |
 | `MBOS_DATA=copy-of-an-older-disk.img bash boot.sh` | its documents and history |
 
 ## 3. Sign, tag and publish (the owner)

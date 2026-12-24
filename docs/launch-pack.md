@@ -198,3 +198,25 @@ Where a newcomer stops, worst first:
 8. **The numbers of this pack were one milestone old** (147, 151, 709: before encryption).
 9. **`master` was red**: the last ARM64 run failed in the job that tests the unmodified upstream,
    on a timing check of its scheduler. The job that tests MBOS was green.
+
+### After the change
+
+The release now carries the kitchen thread as an image of its own (`boot.sh --demo`), and the
+README opens with it. The same host, an empty directory, the README's commands with the files
+served locally because the release is not published:
+
+| Step | Time |
+|---|---|
+| Download (35 MB, local), `shasum -a 256 -c` with 7 files OK, boot to the desktop | 0.7 s |
+| Documents, first account, recovery key, first document | 14 s |
+| **Total** | **about 15 s and one paste**, plus the real download; only QEMU to install |
+
+Until the owner publishes the release that command answers 404; the README says so and gives the
+build from source, which works today. The compiled path was not tried on macOS or on ARM.
+
+**No demo in the browser.** QEMU itself has been built for the browser, AArch64 guests included,
+so running the real system there is not ruled out. It was not built and nothing was measured: the
+demonstrations known to us are of text consoles, while MBOS needs QEMU's graphical display and
+pointer; the page needs hosting with cross-origin isolation, which is a repository setting and
+the owner's; and each login hashes the password 600 000 times on an emulated processor inside
+another. A page that only imitated the desktop would be a mockup and is excluded.

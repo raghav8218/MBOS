@@ -1,0 +1,65 @@
+diff --git a/user/compositor/src/main.rs b/user/compositor/src/main.rs
+index 7f28520..6603bac 100644
+--- a/user/compositor/src/main.rs
++++ b/user/compositor/src/main.rs
+@@ -740,6 +740,12 @@ impl Compositor {
+                         .iter()
+                         .find(|g| g.command == command)
+                         .map_or(0, |g| g.caps);
++                    // MBOS patch (ADR-0034): the model service started again with its journal
++                    // sealed. Whoever was logged in has to open it.
++                    if self.model.as_ref().is_some_and(|m| m.locked()) && self.person.is_some() {
++                        println!("compositor: the documents are locked, log in again");
++                        self.end_session();
++                    }
+                     if caps & options::caps::LOGIN != 0 {
+                         self.relogin(&command);
+                         self.reap(now);
+@@ -1043,15 +1049,9 @@ impl Compositor {
+             println!("compositor: no model service, no login");
+             return;
+         };
+-        if let Some(p) = self.person.take() {
+-            let _ = m.logout(p);
+-            println!("compositor: session of {} ended", p);
+-            for c in &mut self.clients {
+-                c.dead = true;
+-            }
+-            self.end_programs();
+-        }
+-        match m.bind_login() {
++        let bound = m.bind_login();
++        self.end_session();
++        match bound {
+             Ok((login, notices)) => {
+                 self.notices = Some(notices);
+                 launch(command, alloc::vec![login]);
+@@ -1060,6 +1060,19 @@ impl Compositor {
+         }
+     }
+ 
++    /// MBOS patch (ADR-0027): ends the session, if any.
++    fn end_session(&mut self) {
++        let (Some(m), Some(p)) = (self.model.as_ref(), self.person.take()) else {
++            return;
++        };
++        let _ = m.logout(p);
++        println!("compositor: session of {} ended", p);
++        for c in &mut self.clients {
++            c.dead = true;
++        }
++        self.end_programs();
++    }
++
+     /// MBOS patch (ADR-0031): ends every program of the session: all that this compositor
+     /// started, directly or through others, with or without a window. A program whose parent
+     /// is gone cannot be placed and is ended too; init, its services and what they run (the
+@@ -1117,6 +1130,8 @@ impl Compositor {
+             Ok(()) => {
+                 if let Ok(s) = mbos_client::model::proto::SessionNotice::decode(&buf) {
+                     println!("compositor: session of {} ({})", s.principal, s.name);
++                    // Told before this login: no longer so.
++                    self.model.as_ref().map(|m| m.locked());
+                     // One session per login window: a second notice would replace this
+                     // person without ending their session.
+                     self.notices = None;

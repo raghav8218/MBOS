@@ -1,8 +1,8 @@
 //! Password hashes for desktop accounts: PBKDF2 (RFC 8018) with HMAC-SHA256 from
 //! `vibe-crypto`, a 16-byte random salt and the iteration count stored with the hash so it
-//! can be raised later. Not memory-hard: an attacker with the disk image could guess faster
-//! than with Argon2, but such an attacker already reads every document (no encryption at
-//! rest, THREAT_MODEL), so the hash only protects passwords reused elsewhere (ADR-0027).
+//! can be raised later. Not memory-hard: an attacker with the disk image can guess faster
+//! than with Argon2. The hashes themselves are inside the encrypted journal; what such an
+//! attacker works on is the wrapped key at its head ([`crate::vault`], ADR-0034).
 
 use vibe_crypto::ct;
 use vibe_crypto::mac::HmacSha256;

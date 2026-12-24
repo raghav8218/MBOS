@@ -31,6 +31,7 @@ pub mod schema;
 pub mod semantic;
 pub mod store;
 pub mod trace;
+pub mod vault;
 
 use capability::{Grant, Operation, Request, permits};
 

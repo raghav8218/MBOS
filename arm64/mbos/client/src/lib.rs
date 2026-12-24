@@ -103,6 +103,19 @@ impl Control {
         Ok((client.into_handle().duplicate(CLIENT_RIGHTS)?, notices))
     }
 
+    /// Whether the service has started since this was last asked with its journal sealed: no
+    /// person is logged in any more, whatever the launcher believes (ADR-0034).
+    pub fn locked(&self) -> bool {
+        let mut any = false;
+        let (mut buf, mut hs) = (Vec::new(), Vec::new());
+        while self.0.read(&mut buf, &mut hs).is_ok() {
+            any = true;
+            buf.clear();
+            hs.clear();
+        }
+        any
+    }
+
     /// The person's session ended: recorded by the service, then revoked.
     pub fn logout(&self, principal: u32) -> Result<()> {
         self.0
@@ -788,6 +801,26 @@ impl Client {
             if want == 0 {
                 return Err(Failure::Protocol);
             }
+        }
+    }
+
+    /// The chain head, records and documents of the backup at `path`, read by the service.
+    /// `Conflict`: it was sealed elsewhere and `recovery` is not its recovery key.
+    pub fn check_backup(
+        &mut self,
+        path: &str,
+        recovery: &str,
+    ) -> core::result::Result<([u8; 32], u64, u64), Failure> {
+        match self.call(&Request::CheckBackup {
+            path: path.into(),
+            recovery: recovery.into(),
+        })? {
+            Reply::Checked {
+                head,
+                records,
+                objects,
+            } => Ok((head, records, objects)),
+            _ => Err(Failure::Protocol),
         }
     }
 

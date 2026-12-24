@@ -31,9 +31,10 @@ digests on your machine with those of the release before signing.
 | `cd dist/VERSION && sha256sum -c SHA256SUMS` | `OK` for each file |
 | `bash boot.sh` in an empty directory with the files | a new `mbos-data.img`; the desktop with its panel; no line with `panic` on the console |
 | Open **Documents** in the launcher | the Log in window, asking for the first account |
-| Name, password twice, Enter | Documents with the guide, nine documents |
+| Name, password twice, Enter | "Write down the recovery key" |
+| **I have written it down** | Documents with the guide, nine documents |
 | New document, text, Ctrl+S in the Editor | revision 2 in Documents |
-| Close QEMU, `bash boot.sh` again, log in | the document and its history |
+| Close QEMU, `bash boot.sh` again, Documents | "The documents are locked until someone logs in"; after the login the document and its history |
 | `bash arm64/run.sh --thread-demo` in the clone, Documents, first account | the kitchen thread, seven documents, **Decisioni cucina** selected |
 | **Ctrl+G** | sources on the left, **Budget cucina** and **Ordine lavori** on the right, **Verbale riunione** pinned at revision 2 |
 | `MBOS_DATA=copy-of-an-older-disk.img bash boot.sh` | its documents and history |

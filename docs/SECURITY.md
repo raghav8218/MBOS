@@ -26,8 +26,9 @@ See [ADR-0012](adr/0012-secure-model-native-os.md). Every change affecting a tru
 | Supply chain | Locked dependencies, SBOM, signed release, vulnerability review | altered artifact rejected |
 
 Current gaps (ARM64): per-object permissions (ADR-0027) and mandatory approval (ADR-0028) hold
-for documents in the journal, not for files in `/data`; approval is not a trusted path; the
-disk image is not encrypted; journal records are not signed and a complete rewrite is detectable only against an
-independently kept head; the H3 IPC isolation changes await independent review. Status and
+for documents in the journal, not for files in `/data`; files in `/data/home`
+are not encrypted (the journal is, ADR-0034);
+journal records are not signed and a complete rewrite is detectable only against an
+independently kept head; the compositor is trusted, by decision of the owner. Status and
 evidence: [ROADMAP](ROADMAP.md). The Linux reference monitor and its controls (ADR-0013 to
 ADR-0019) were removed with that profile (ADR-0026).

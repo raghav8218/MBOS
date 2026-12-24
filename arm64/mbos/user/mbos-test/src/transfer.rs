@@ -13,7 +13,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use mbos_client::model::bundle::{self, Verdict, Why};
-use mbos_client::model::proto::{LoginReply, LoginRequest, PlanItem, Reply, Request};
+use mbos_client::model::proto::{PlanItem, Reply, Request};
 use mbos_client::model::schema::{Kind, Rule, Schema};
 use mbos_client::model::semantic::{Properties, Reference, Value};
 use mbos_client::model::store::{Change, Field, Record, Store};
@@ -21,6 +21,7 @@ use mbos_client::model::{Error as E, SYSTEM};
 use mbos_client::{Client, Control, Failure};
 use vibe_rt::{fs, println};
 
+use super::sealing::{first_account, window};
 use super::{ANNA, ANNA_PASSWORD, BRUNO, BRUNO_PASSWORD, T, find, refused};
 
 const BUNDLE: &str = "/data/carried.bundle";
@@ -32,15 +33,10 @@ fn link(id: u64, revision: u64) -> Value {
 }
 
 fn accounts(t: &mut T, ctl: &Control) -> (Client, Client) {
-    let made = ctl.bind_login().ok().map(|(h, _notices)| {
-        mbos_client::Login::from_handle(h).call(&LoginRequest::FirstAccount {
-            name: "Anna".into(),
-            password: ANNA_PASSWORD.into(),
-        })
-    });
+    let made = first_account(&mut window(ctl), "Anna", ANNA_PASSWORD);
     let mut a = Client::from_handle(ctl.bind(ANNA, true).unwrap());
     t.check(
-        made == Some(Ok(LoginReply::Ok)) && a.add_account("Bruno", BRUNO_PASSWORD) == Ok(BRUNO),
+        made && a.add_account("Bruno", BRUNO_PASSWORD) == Ok(BRUNO),
         "Anna and Bruno have accounts",
     );
     (a, Client::from_handle(ctl.bind(BRUNO, true).unwrap()))

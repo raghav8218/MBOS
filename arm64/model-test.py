@@ -177,7 +177,7 @@ if os.path.exists(img):
     os.remove(img)
 phase("persons")
 text = phase("persons-again")
-check("logged in" not in text, "persons-again: no login happened")
+check(text.count("logged in") == 1, "persons-again: only the login that opens the journal")
 # Mandatory governance (ADR-0028) between those persons, across a reboot.
 phase("governance")
 phase("governance-again")
@@ -220,6 +220,95 @@ img = os.path.join(out, "hardening-disk.img")
 if os.path.exists(img):
     os.remove(img)
 phase("hardening")
+
+# The journal sealed on the disk (ADR-0034).
+SECRETS = [b"parola-che-nessuno", b"Di Bruno", b"Segreto", b"Anna", b"Bruno"]
+
+
+def journal_bytes():
+    path = os.path.join(out, "journal.bin")
+    if os.path.exists(path):
+        os.remove(path)
+    check(xtask("disk", "--image", img, "get", "/.model/journal", path).returncode == 0, "journal read from the disk")
+    with open(path, "rb") as f:
+        return f.read()
+
+
+def is_sealed(when):
+    b = journal_bytes()
+    check(b.startswith(b"MBOS sealed journal 1") and not any(w in b for w in SECRETS),
+          f"{when}: the journal on the disk is sealed and names nobody")
+
+
+img = os.path.join(out, "sealed-disk.img")
+if os.path.exists(img):
+    os.remove(img)
+phase("seal")
+is_sealed("seal")
+with open(img, "rb") as f:
+    disk = f.read()
+check(b"parola-che-nessuno" not in disk, "seal: the text is nowhere in the whole disk image")
+del disk
+phase("seal-again")
+backup = {n: os.path.join(out, n) for n in ["sealed-backup.mbos", "paper.txt"]}
+for n, path in backup.items():
+    check(xtask("disk", "--image", img, "get", "/" + n, path).returncode == 0, f"seal: {n} carried out")
+# Power cuts while a change of password writes the whole file again: the place in the header
+# and the account change together or not at all.
+kept = img
+for i, marker in enumerate(["modeld: restore staging write started", "modeld: restore staging durable",
+                            "modeld: restore publishing", "fs: model restore renamed", "MBOS PASSWORD CHANGED true"]):
+    img = os.path.join(out, "sealed-cut.img")
+    shutil.copyfile(kept, img)
+    log, _, killed = boot("seal-crash", f"seal-cut-{i}", marker=marker)
+    check(killed and marker in log, f"seal cut {i}: observed {marker}")
+    check(xtask("disk", "--image", img, "fsck").returncode == 0, f"seal cut {i}: volume consistent")
+    is_sealed(f"seal cut {i}")
+    log, _, _ = boot("seal-verify", f"seal-verify-{i}")
+    state = "OLD" if "MBOS PASSWORD OLD" in log else "NEW" if "MBOS PASSWORD NEW" in log else "none"
+    check("MBOS MODEL SEAL-VERIFY PASS" in log and (state == "NEW" or i < 4), f"seal cut {i}: one password works ({state})")
+    os.remove(img)
+img = kept
+# Damage to a sealed journal: refused whole, whoever logs in.
+b = bytearray(journal_bytes())
+b[len(b) // 2] ^= 1
+bad = os.path.join(out, "journal-bad.bin")
+with open(bad, "wb") as f:
+    f.write(b)
+img = os.path.join(out, "sealed-bad.img")
+shutil.copyfile(kept, img)
+check(xtask("disk", "--image", img, "put", bad, "/.model/journal").returncode == 0, "seal damaged: written to a copy")
+log, _, _ = boot("seal-again", "seal-damaged")
+check("modeld: journal damaged at byte" in log and "logged in" not in log, "seal damaged: opened by nobody")
+os.remove(img)
+img = kept
+phase("recovery")
+phase("recovery-again")
+is_sealed("recovery")
+os.remove(img)
+# The backup on another installation.
+img = os.path.join(out, "sealed-other.img")
+if os.path.exists(img):
+    os.remove(img)
+check(xtask("disk", "--image", img, "mkfs").returncode == 0, "elsewhere: a new installation's disk")
+for n, path in backup.items():
+    check(xtask("disk", "--image", img, "put", path, "/" + n).returncode == 0, f"elsewhere: {n} carried in")
+phase("elsewhere")
+os.remove(img)
+# A disk from before: the journal that phase `persons` left with `master` at f66dddf
+# (arm64/fixtures/before-sealing.journal, synthetic).
+img = os.path.join(out, "before-disk.img")
+if os.path.exists(img):
+    os.remove(img)
+check(xtask("disk", "--image", img, "mkfs").returncode == 0, "before: a disk")
+xtask("disk", "--image", img, "mkdir", "/.model")
+old = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fixtures", "before-sealing.journal")
+check(xtask("disk", "--image", img, "put", old, "/.model/journal").returncode == 0, "before: an open journal on it")
+phase("before")
+is_sealed("before")
+phase("before-again")
+phase("before-last")
+os.remove(img)
 
 # Agents (ADR-0033): the denial matrix, then an interrupted effect across a reboot.
 img = os.path.join(out, "agents-disk.img")

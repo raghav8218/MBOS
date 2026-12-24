@@ -16,8 +16,10 @@ with the run of each commit.
   are [vibeOS](https://github.com/DimitriFourny/vibeOS), pinned to one revision, with the
   patches in `arm64/patches`. vibeOS calls itself a demonstration and says its cryptography
   was never audited.
-- **Not encrypted.** Whoever holds the data disk reads everything on it, whatever the accounts
-  and shares say.
+- **Not a fully encrypted disk.** Documents, their history and the accounts are encrypted
+  with a key that a password or the recovery key opens. Files in Home are not, exports and the
+  Outbox included. The cryptography was not audited, and guessing a weak password is not
+  made hard enough by anything here.
 - **Not free of trust in the compositor.** It tells the model service which person is at the
   desk. If it is wrong or taken over, every check on persons is worth nothing.
 - **Not tried on real hardware.** QEMU's `virt` machine only.
@@ -31,6 +33,9 @@ with the run of each commit.
 - **History that adds up.** Every change is a record in a chain of hashes with person, time and
   reason. Any past date can be looked at; an old revision comes back as a new one.
 - **Persons.** Accounts with passwords, private documents, shares to read or to edit.
+- **Documents encrypted on the disk**, from the first account on. Its creation shows a
+  **recovery key once**: write it down. Without it and without any password the documents are
+  lost.
 - **Baselines.** The whole of what one can read, kept under a name: contents, trace, comparison
   and restore.
 - **Approval.** A document can require it. Then text, fields, name, collection, type and trash
@@ -74,8 +79,8 @@ sha256sum -c SHA256SUMS        # macOS: shasum -a 256 -c SHA256SUMS
 bash boot.sh
 ```
 
-The first start formats a blank `mbos-data.img` and adds the guide. Create the first account, then open
-**Documents**. The synthetic kitchen renovation of the README needs the source tree:
+The first start formats a blank `mbos-data.img` and adds the guide. Open **Documents**, create
+the first account and write down the recovery key. The synthetic kitchen renovation of the README needs the source tree:
 `bash arm64/run.sh --thread-demo`.
 
 ## Files

@@ -3,6 +3,10 @@
 //! without persons) tells the compositor, which binds the person's apps, and the window
 //! closes. The password never leaves this process except in the login request.
 //!
+//! The first account (or the administrator's first login on a disk from before) seals the
+//! documents (ADR-0034): the window shows the recovery key and nothing is done until the
+//! person says it is written down. With that key it also sets a new password.
+//!
 //! `login people` (a `model` app, the launcher's People): the accounts, adding a person
 //! (administrators) and changing one's own password.
 
@@ -29,6 +33,10 @@ enum Msg {
     Password,
     Repeat,
     Submit,
+    /// The recovery key is written down.
+    Kept,
+    /// Show the page that takes the recovery key.
+    Lost,
     /// People: the new person's password, the old and the new own password.
     NewPassword,
     Old,
@@ -63,10 +71,22 @@ impl Secret {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Page {
+    /// No account yet: this creates the first, the administrator.
+    First,
+    Login {
+        locked: bool,
+    },
+    /// The recovery key and a new password.
+    Lost,
+}
+
 struct LoginApp {
     login: Option<Login>,
-    /// No account yet: this creates the first, the administrator.
-    first: bool,
+    page: Page,
+    body: WidgetId,
+    /// The person's name, or the recovery key.
     name: WidgetId,
     password: WidgetId,
     repeat: WidgetId,
@@ -79,10 +99,17 @@ impl LoginApp {
     fn new(ui: &mut Ui<Msg>, _cx: &Context<Msg>) -> LoginApp {
         let mut login = Login::from_startup();
         let state = login.as_mut().map(|l| l.call(&LoginRequest::State));
-        let first = matches!(state, Some(Ok(LoginReply::State { accounts: false })));
+        let page = match state {
+            Some(Ok(LoginReply::State {
+                accounts: false, ..
+            })) => Page::First,
+            Some(Ok(LoginReply::State { locked, .. })) => Page::Login { locked },
+            _ => Page::Login { locked: false },
+        };
         let mut a = LoginApp {
             login,
-            first,
+            page,
+            body: WidgetId::NONE,
             name: WidgetId::NONE,
             password: WidgetId::NONE,
             repeat: WidgetId::NONE,
@@ -90,80 +117,155 @@ impl LoginApp {
             secret: Secret::default(),
             again: Secret::default(),
         };
-        let (title, hint, button) = if first {
-            (
-                "Create the first account",
-                "This person administers the computer: adds others, never reads their documents.",
-                "Create account",
-            )
-        } else {
-            ("Log in", "Your name and password.", "Log in")
-        };
         ui.build(|b| {
-            b.column().fill().padding(24).spacing(12).children(|b| {
-                b.row().spacing(16).children(|b| {
-                    b.icon(Icon::User, 40).tone(Tone::Accent);
-                    b.column().spacing(2).fill().children(|b| {
-                        b.title(title);
-                        b.caption(hint).wrap();
-                    });
-                });
-                b.label("Name").small().dim();
-                b.text_field("").placeholder("Name").bind(&mut a.name);
-                b.label("Password").small().dim();
-                b.text_field("")
-                    .placeholder("At least 8 characters")
-                    .on_change(Msg::Password)
-                    .on_submit(Msg::Submit)
-                    .bind(&mut a.password);
-                if first {
-                    b.label("Repeat the password").small().dim();
-                    b.text_field("")
-                        .on_change(Msg::Repeat)
-                        .on_submit(Msg::Submit)
-                        .bind(&mut a.repeat);
-                }
-                b.label("").dim().wrap().bind(&mut a.status);
-                b.spacer();
-                b.row().spacing(8).children(|b| {
-                    b.spacer().fill();
-                    b.button(button)
-                        .primary()
-                        .default_button()
-                        .on_click(Msg::Submit);
-                });
-            });
+            b.column()
+                .fill()
+                .padding(24)
+                .spacing(12)
+                .bind(&mut a.body)
+                .children(|_| {});
         });
-        ui.focus(a.name);
-        if a.login.is_none() || state.is_some_and(|s| s.is_err()) {
+        a.show(ui, page);
+        if a.login.is_none() || !matches!(state, Some(Ok(LoginReply::State { .. }))) {
             ui.set_text(a.status, "The document service is not available.");
         }
         a
     }
 
+    fn show(&mut self, ui: &mut Ui<Msg>, page: Page) {
+        self.page = page;
+        (self.secret, self.again) = (Secret::default(), Secret::default());
+        let (title, hint, what, button) = match page {
+            Page::First => (
+                "Create the first account",
+                "This person administers the computer: adds others, never reads their documents.",
+                "Name",
+                "Create account",
+            ),
+            Page::Login { locked: true } => (
+                "Log in",
+                "The documents are locked until someone logs in.",
+                "Name",
+                "Log in",
+            ),
+            Page::Login { locked: false } => {
+                ("Log in", "Your name and password.", "Name", "Log in")
+            }
+            Page::Lost => (
+                "Use the recovery key",
+                "Sets a new password for the administrator.",
+                "Recovery key",
+                "Set password",
+            ),
+        };
+        let new = !matches!(page, Page::Login { .. });
+        ui.rebuild(self.body, |b| {
+            b.row().spacing(16).children(|b| {
+                b.icon(Icon::User, 40).tone(Tone::Accent);
+                b.column().spacing(2).fill().children(|b| {
+                    b.title(title);
+                    b.caption(hint).wrap();
+                });
+            });
+            b.label(what).small().dim();
+            b.text_field("").placeholder(what).bind(&mut self.name);
+            b.label(if page == Page::Lost {
+                "New password"
+            } else {
+                "Password"
+            })
+            .small()
+            .dim();
+            b.text_field("")
+                .placeholder("At least 8 characters")
+                .on_change(Msg::Password)
+                .on_submit(Msg::Submit)
+                .bind(&mut self.password);
+            if new {
+                b.label("Repeat the password").small().dim();
+                b.text_field("")
+                    .on_change(Msg::Repeat)
+                    .on_submit(Msg::Submit)
+                    .bind(&mut self.repeat);
+            }
+            b.label("").dim().wrap().bind(&mut self.status);
+            b.spacer();
+            b.row().spacing(8).children(|b| {
+                if !new {
+                    b.button("Password lost\u{2026}").on_click(Msg::Lost);
+                }
+                b.spacer().fill();
+                b.button(button)
+                    .primary()
+                    .default_button()
+                    .on_click(Msg::Submit);
+            });
+        });
+        ui.focus(self.name);
+    }
+
+    /// The recovery key, once.
+    fn show_key(&mut self, ui: &mut Ui<Msg>, key: &str) {
+        // Two lines of four groups.
+        let (one, two) = key.split_at_checked(20).unwrap_or((key, ""));
+        ui.rebuild(self.body, |b| {
+            b.title("Write down the recovery key");
+            b.heading(one).align(Align::Center);
+            b.heading(two).align(Align::Center);
+            b.label(
+                "From now on your documents are encrypted on the disk (files in Home are not). If every password is lost, only this key opens them. It is shown this once.",
+            )
+            .wrap();
+            b.label("Keep it on paper, away from this computer: who has it and the disk can read everything.")
+                .dim()
+                .wrap();
+            b.label("").dim().wrap().bind(&mut self.status);
+            b.spacer();
+            b.row().spacing(8).children(|b| {
+                b.spacer().fill();
+                b.button("I have written it down")
+                    .primary()
+                    .on_click(Msg::Kept);
+            });
+        });
+        vibe_rt::println!("login: recovery key shown");
+    }
+
     fn submit(&mut self, ui: &mut Ui<Msg>) {
-        let Some(l) = self.login.as_mut() else { return };
         let name = String::from(ui.text(self.name).trim());
         let password = core::mem::take(&mut self.secret.0);
-        let req = if self.first {
-            if password != self.again.0 {
+        if !matches!(self.page, Page::Login { .. }) {
+            let again = core::mem::take(&mut self.again.0);
+            self.again.clear(ui, self.repeat);
+            if password != again {
                 self.secret.clear(ui, self.password);
-                self.again.clear(ui, self.repeat);
                 ui.set_text(self.status, "The two passwords differ.");
                 return;
             }
-            LoginRequest::FirstAccount { name, password }
-        } else {
-            LoginRequest::Login { name, password }
-        };
-        ui.set_text(self.status, "Checking\u{2026}");
-        let reply = l.call(&req);
-        self.secret.clear(ui, self.password);
-        if self.first {
-            self.again.clear(ui, self.repeat);
         }
-        let text = match reply {
+        self.secret.clear(ui, self.password);
+        self.send(
+            ui,
+            match self.page {
+                Page::First => LoginRequest::FirstAccount { name, password },
+                Page::Login { .. } => LoginRequest::Login { name, password },
+                Page::Lost => LoginRequest::Recover {
+                    key: name,
+                    password,
+                },
+            },
+        );
+    }
+
+    fn send(&mut self, ui: &mut Ui<Msg>, req: LoginRequest) {
+        let Some(l) = self.login.as_mut() else { return };
+        ui.set_text(self.status, "Checking\u{2026}");
+        let text = match l.call(&req) {
             Ok(LoginReply::Ok) => return ui.close(),
+            Ok(LoginReply::Recovery { key }) => return self.show_key(ui, &key),
+            Ok(LoginReply::Refused { wait_s: 0 }) if self.page == Page::Lost => {
+                String::from("Not the recovery key.")
+            }
             Ok(LoginReply::Refused { wait_s: 0 }) => String::from("Wrong name or password."),
             Ok(LoginReply::Refused { wait_s }) => {
                 format!("Too many attempts: try again in {wait_s} s.")
@@ -172,6 +274,9 @@ impl LoginApp {
                 String::from("A name of 1 to 32 bytes, and a password of 8 to 128 bytes.")
             }
             Ok(LoginReply::Failed(E::Denied)) => String::from("An account already exists."),
+            Ok(LoginReply::Failed(E::Unavailable)) => {
+                String::from("The documents cannot be opened: see the system console.")
+            }
             Ok(_) | Err(Failure::Service(_)) => String::from("The login was refused."),
             Err(_) => String::from("The document service did not answer."),
         };
@@ -186,6 +291,8 @@ impl App for LoginApp {
             Msg::Password => self.secret.update(ui, self.password),
             Msg::Repeat => self.again.update(ui, self.repeat),
             Msg::Submit => self.submit(ui),
+            Msg::Kept => self.send(ui, LoginRequest::Kept),
+            Msg::Lost => self.show(ui, Page::Lost),
             _ => {}
         }
     }

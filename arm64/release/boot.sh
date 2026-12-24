@@ -3,7 +3,7 @@
 #
 #   bash boot.sh             # kernel and system beside this script; documents in ./mbos-data.img
 #
-# The data disk is NOT encrypted: whoever has the file reads the documents. The machine has no
+# On the data disk the documents are encrypted, files in Home are NOT. The machine has no
 # network. Research prototype: never put real secrets or personal data in it.
 # More QEMU options go after the name, for example: bash boot.sh -display none
 set -euo pipefail

@@ -16,19 +16,14 @@ use vibe_rt::channel::Channel;
 use vibe_rt::println;
 use vibe_rt::time::{Duration, Instant};
 
+use super::sealing::{first_account, window};
 use super::{ANNA, ANNA_PASSWORD, BRUNO, BRUNO_PASSWORD, T, find, refused};
 
 pub fn hardening(t: &mut T, ctl: &Control) {
-    let Ok((h, _notices)) = ctl.bind_login() else {
-        return t.check(false, "login channel bound");
-    };
-    let first = mbos_client::Login::from_handle(h).call(&LoginRequest::FirstAccount {
-        name: "Anna".into(),
-        password: ANNA_PASSWORD.into(),
-    });
+    let first = first_account(&mut window(ctl), "Anna", ANNA_PASSWORD);
     let mut a = Client::from_handle(ctl.bind(ANNA, true).unwrap());
     t.check(
-        first == Ok(LoginReply::Ok) && a.add_account("Bruno", BRUNO_PASSWORD) == Ok(BRUNO),
+        first && a.add_account("Bruno", BRUNO_PASSWORD) == Ok(BRUNO),
         "Anna and Bruno have accounts",
     );
     let mut b = Client::from_handle(ctl.bind(BRUNO, true).unwrap());

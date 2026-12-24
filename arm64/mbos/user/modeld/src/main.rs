@@ -31,6 +31,10 @@
 //! are opened again. The journal is bounded ([`MAX_JOURNAL`]); a channel bound with the
 //! backup grant can read the whole journal ([`Request::Backup`]) and replace it with a
 //! backup that replays completely ([`Request::RestoreBackup`]).
+//!
+//! From the first account on the journal is sealed on the disk (`mbos_model::vault`,
+//! ADR-0034). After a start it is locked: nothing is served until a person's password or
+//! the recovery key opens it. The key then stays in this process until it stops.
 
 #![no_std]
 #![no_main]
@@ -55,6 +59,7 @@ use mbos_model::proto::{
 };
 use mbos_model::semantic::{Properties, Value};
 use mbos_model::store::{Change, Field, Record, Store};
+use mbos_model::vault::{self, Header, Key};
 use mbos_model::{
     Edit, Error, MAX_JOURNAL, MAX_NAME, MAX_TEXT, SYSTEM, Session, authorized, journal_room,
     next_revision, resource,
@@ -137,6 +142,22 @@ struct Conn {
     /// A login channel (ADR-0027): only [`LoginRequest`]s, and the launcher's notice channel
     /// to tell a successful login on.
     login: Option<Channel>,
+    /// What this login channel does once its recovery key is written down.
+    offer: Option<Offer>,
+}
+
+/// A sealing that waits for its recovery key to be written down ([`LoginRequest::Kept`]).
+struct Offer {
+    vault: Vault,
+    /// The first account, or none: an account there was before journals were sealed.
+    account: Option<Change>,
+    principal: u32,
+}
+
+/// The key of the journal on the disk and the header it is written with.
+struct Vault {
+    header: Header,
+    key: Key,
 }
 
 /// A request waiting for a password hash.
@@ -146,16 +167,25 @@ struct Job {
     step: Step,
 }
 
-/// What a finished hash is for.
+/// What a finished hash is for. Where the journal is sealed, a second hash of the same
+/// password follows: the one that opens it.
 enum Step {
-    /// A login: the account of that name, if enabled, and its stored hash.
-    Login(Option<u32>, bool, [u8; 32]),
-    /// The first account, or another one: its name and the salt of the new hash.
-    First(String, [u8; 16]),
-    Add(String, [u8; 16]),
+    /// A login on a locked journal.
+    Unlock,
+    /// A login: the account of that name, if enabled, its stored hash, and the password.
+    Login(Option<u32>, bool, [u8; 32], String),
+    /// A place in the header for a person who has just logged in.
+    Slot(u32),
+    /// The first account, or another one: its name, the salt of the new hash, the password.
+    First(String, [u8; 16], String),
+    Add(String, [u8; 16], String),
+    /// The first sealing, for a new account or one that was there before.
+    Seal(Header, u32, Option<Change>),
     /// A password change: first the current password against the stored hash, then the new.
     Old([u8; 32], String),
-    New([u8; 16]),
+    New(u32, [u8; 16], String),
+    /// A new or changed account, with its place in the header.
+    Place(u32, Change),
 }
 
 /// A hash to compute before a request can be answered.
@@ -174,6 +204,10 @@ enum Begun<T> {
 
 type LoginAnswer = (LoginReply, Option<SessionNotice>);
 
+fn random(b: &mut [u8]) -> Result<(), Error> {
+    vibe_rt::random::fill(b).map_err(|_| Error::Unavailable)
+}
+
 /// Most bytes of appended parts held for all channels together.
 const MAX_DRAFTS: usize = 8 * 1024 * 1024;
 const MAX_PRINCIPAL_DRAFTS: usize = 2 * MAX_TEXT;
@@ -187,6 +221,12 @@ struct Service {
     end: u64,
     /// The journal could not be verified or written back to a known state.
     failed: bool,
+    /// The header of a sealed journal nobody has opened since the start (`failed` too).
+    locked: Option<Header>,
+    /// Wrong passwords since then: nothing can be recorded yet.
+    guesses: u32,
+    /// None: the journal is in the clear.
+    vault: Option<Vault>,
     /// A backup replaced the journal: the service stops once the reply is sent, and init
     /// starts it again from the restored journal.
     stop: bool,
@@ -219,6 +259,9 @@ impl Service {
             head: [0; 32],
             end: 0,
             failed: true,
+            locked: None,
+            guesses: 0,
+            vault: None,
             stop: false,
             grants: BTreeMap::new(),
             why: ("system".into(), alloc::string::String::new()),
@@ -232,50 +275,164 @@ impl Service {
             println!("modeld: no randomness for review tokens; refusing requests");
             return s;
         }
-        let mut bytes = Vec::new();
-        if let Err(e) = s.file.read_to_end(&mut bytes) {
-            println!(
-                "modeld: cannot read the journal ({:?}); refusing requests",
-                e
-            );
+        let bytes = match read_whole(&s.file) {
+            Ok(b) => b,
+            Err(e) => {
+                println!(
+                    "modeld: cannot read the journal ({:?}); refusing requests",
+                    e
+                );
+                return s;
+            }
+        };
+        if vault::is_sealed(&bytes) {
+            match Header::decode(&bytes) {
+                Ok((h, _)) => {
+                    println!("modeld: the journal is sealed; waiting for a login");
+                    s.locked = Some(h);
+                }
+                Err(_) => println!("modeld: journal damaged at byte 0; refusing requests"),
+            }
             return s;
         }
         match journal::replay(&bytes) {
             Ok(r) => {
-                if r.torn > 0 {
-                    if s.file
-                        .set_len(r.valid)
-                        .and_then(|()| s.file.sync_all())
-                        .is_err()
-                    {
-                        println!("modeld: cannot drop a torn append; refusing requests");
-                        return s;
+                let (valid, torn, new) = (r.valid, r.torn, r.records == 0);
+                if s.serve(r, valid, torn) {
+                    if new {
+                        s.add_guide();
                     }
-                    println!(
-                        "modeld: recovered: dropped {} bytes of an interrupted append",
-                        r.torn
-                    );
+                    s.name_instance();
                 }
-                println!(
-                    "modeld: ready, {} records, {} objects, head {}",
-                    r.records,
-                    r.store.objects.len(),
-                    hex8(&r.head)
-                );
-                (s.store, s.head, s.end, s.failed) = (r.store, r.head, r.valid, false);
-                // A restart does not shorten the wait: it starts again from now.
-                s.login_after = monotonic() + s.store.acl.login_delay();
-                if r.records == 0 {
-                    s.add_guide();
-                }
-                s.name_instance();
             }
-            Err(c) => println!(
-                "modeld: journal damaged at byte {} ({:?}); refusing requests",
-                c.offset, c.error
-            ),
+            Err(c) => damaged(&c),
         }
         s
+    }
+
+    /// Serves what was replayed from the first `valid` bytes of the file; false if the
+    /// `torn` bytes after them cannot be dropped.
+    fn serve(&mut self, r: journal::Replay, valid: u64, torn: u64) -> bool {
+        if torn > 0 {
+            if self
+                .file
+                .set_len(valid)
+                .and_then(|()| self.file.sync_all())
+                .is_err()
+            {
+                println!("modeld: cannot drop a torn append; refusing requests");
+                return false;
+            }
+            println!(
+                "modeld: recovered: dropped {} bytes of an interrupted append",
+                torn
+            );
+        }
+        println!(
+            "modeld: ready, {} records, {} objects, head {}",
+            r.records,
+            r.store.objects.len(),
+            hex8(&r.head)
+        );
+        (self.store, self.head, self.end, self.failed) = (r.store, r.head, valid, false);
+        // A restart does not shorten the wait: it starts again from now.
+        self.login_after = monotonic() + self.store.acl.login_delay();
+        true
+    }
+
+    /// Opens the locked journal with `key`.
+    fn unlock(&mut self, key: Key) -> Result<(), Error> {
+        let header = self.locked.take().ok_or(Error::Malformed)?;
+        let bytes = read_whole(&self.file).map_err(|_| Error::Unavailable)?;
+        let opened = vault::open(&bytes, &key).map_err(|c| {
+            damaged(&c);
+            Error::Unavailable
+        })?;
+        drop(bytes);
+        if !self.serve(opened.replay, opened.valid, opened.torn) {
+            return Err(Error::Unavailable);
+        }
+        self.vault = Some(Vault { header, key });
+        Ok(())
+    }
+
+    /// Writes the whole journal again, sealed as `vault` says, with `rec` (if any) at its
+    /// end: all of it or nothing, so that a person's account and place never differ.
+    fn reseal(&mut self, vault: Vault, rec: Option<Record>) -> Result<(), Error> {
+        let mut now = alloc::vec![0; self.end as usize];
+        let mut got = 0;
+        while got < now.len() {
+            match self.file.read_at(&mut now[got..], got as u64) {
+                Ok(0) | Err(_) => return Err(Error::Unavailable),
+                Ok(n) => got += n,
+            }
+        }
+        let mut made = vault.header.encode(&vault.key);
+        match &self.vault {
+            // The data key never changes: what is sealed stays as it is.
+            Some(_) => {
+                let (_, start) = Header::decode(&now).map_err(|_| Error::Unavailable)?;
+                made.extend_from_slice(&now[start..]);
+            }
+            None => made.extend(vault.key.seal_all(&now, &mut random)?),
+        }
+        drop(now);
+        let mut head = self.head;
+        let rec = match rec {
+            Some(rec) => {
+                let (rec, frame, h) = self.prepare(rec)?;
+                made.extend(vault.key.seal(&frame, &mut random)?);
+                head = h;
+                Some(rec)
+            }
+            None => None,
+        };
+        if made.len() as u64 > MAX_JOURNAL {
+            return Err(Error::Exhausted);
+        }
+        self.replace(&made)?;
+        // From here on the old file is gone: without the new one nothing can be served.
+        self.failed = true;
+        match File::model_store(&self.resource) {
+            Ok(f) => self.file = f,
+            Err(_) => {
+                self.stop = true;
+                return Err(Error::Unavailable);
+            }
+        }
+        (self.end, self.head, self.failed) = (made.len() as u64, head, false);
+        self.vault = Some(vault);
+        if let Some(rec) = rec {
+            self.store.apply(rec)?;
+        }
+        Ok(())
+    }
+
+    /// Puts `bytes` in place of the journal file, whole or not at all. When that cannot be
+    /// told, the service stops and starts again from what is there.
+    fn replace(&mut self, bytes: &[u8]) -> Result<(), Error> {
+        // Keep the active journal untouched until a complete staging file is durable.
+        let staged = File::model_stage(&self.resource).map_err(|_| Error::Unavailable)?;
+        // Bounded chunks also give crash tests an observable in-progress write boundary.
+        for (i, chunk) in bytes.chunks(CHUNK).enumerate() {
+            staged
+                .write_all_at(chunk, (i * CHUNK) as u64)
+                .map_err(|_| Error::Unavailable)?;
+            if i == 0 {
+                println!("modeld: restore staging write started");
+            }
+        }
+        staged.sync_all().map_err(|_| Error::Unavailable)?;
+        drop(staged);
+        println!("modeld: restore staging durable");
+        println!("modeld: restore publishing");
+        if File::model_publish(&self.resource).is_err() {
+            // Do not serve using the old open inode.
+            (self.stop, self.failed) = (true, true);
+            println!("modeld: restore publication outcome unknown; restarting");
+            return Err(Error::Unavailable);
+        }
+        Ok(())
     }
 
     /// Gives this installation its random identity, once (ADR-0032).
@@ -414,7 +571,8 @@ impl Service {
     /// Whether the whole journal belongs to one person: a backup or restore otherwise hands
     /// every person's documents to whoever runs it (C1).
     fn one_person(&self) -> bool {
-        self.store.acl.accounts.len() <= 1
+        // Locked, it is not known.
+        self.locked.is_none() && self.store.acl.accounts.len() <= 1
     }
 
     fn backup(&self, who: Who, offset: u64) -> Result<Reply, Error> {
@@ -438,8 +596,14 @@ impl Service {
         })
     }
 
-    /// Replaces the journal with the backup at `path` once it replays completely to `head`.
-    fn restore_backup(&mut self, who: Who, path: &str, head: &Digest) -> Result<Reply, Error> {
+    /// The backup at `path`, complete and opened: with this journal's key, or with the
+    /// `recovery` key of the installation that sealed it.
+    fn read_backup(
+        &self,
+        who: Who,
+        path: &str,
+        recovery: &str,
+    ) -> Result<(Vec<u8>, journal::Replay), Error> {
         if who.object.is_some() || !who.backup || !self.writer(who) || !self.one_person() {
             return Err(Error::Denied);
         }
@@ -458,37 +622,48 @@ impl Service {
                 return Err(Error::Exhausted);
             }
         }
-        let records = match journal::replay(&bytes) {
-            Ok(r) if r.torn == 0 && r.records > 0 && r.head == *head => r.records,
-            _ => {
-                println!(
-                    "modeld: {} is not the complete backup confirmed; refused",
-                    path
-                );
-                return Err(Error::Malformed);
-            }
+        let refused = || {
+            println!("modeld: {} is not a complete backup; refused", path);
+            Error::Malformed
         };
-        // Keep the active journal untouched until a complete staging file is durable.
-        let staged = File::model_stage(&self.resource).map_err(|_| Error::Unavailable)?;
-        // Bounded chunks also give crash tests an observable in-progress write boundary.
-        for (i, chunk) in bytes.chunks(CHUNK).enumerate() {
-            staged
-                .write_all_at(chunk, (i * CHUNK) as u64)
-                .map_err(|_| Error::Unavailable)?;
-            if i == 0 {
-                println!("modeld: restore staging write started");
-            }
+        let (replay, torn) = if vault::is_sealed(&bytes) {
+            let (header, start) = Header::decode(&bytes).map_err(|_| refused())?;
+            let ours = self.vault.as_ref().map(|v| &v.key);
+            let theirs = header.recover(recovery);
+            let key = ours
+                .filter(|k| header.encode(k) == bytes[..start])
+                .or(theirs.as_ref())
+                .ok_or(Error::Conflict)?;
+            let o = vault::open(&bytes, key).map_err(|_| refused())?;
+            (o.replay, o.torn)
+        } else {
+            let r = journal::replay(&bytes).map_err(|_| refused())?;
+            let torn = r.torn;
+            (r, torn)
+        };
+        if torn != 0 || replay.records == 0 {
+            return Err(refused());
         }
-        staged.sync_all().map_err(|_| Error::Unavailable)?;
-        drop(staged);
-        println!("modeld: restore staging durable");
-        // After attempting publication, do not serve using the old open inode.
+        Ok((bytes, replay))
+    }
+
+    /// Replaces the journal with the backup at `path` once it replays completely to `head`.
+    fn restore_backup(
+        &mut self,
+        who: Who,
+        path: &str,
+        head: &Digest,
+        recovery: &str,
+    ) -> Result<Reply, Error> {
+        let (bytes, replay) = self.read_backup(who, path, recovery)?;
+        if replay.head != *head {
+            println!("modeld: {} is not the backup confirmed; refused", path);
+            return Err(Error::Malformed);
+        }
+        let records = replay.records;
+        drop(replay);
+        self.replace(&bytes)?;
         self.stop = true;
-        println!("modeld: restore publishing");
-        if File::model_publish(&self.resource).is_err() {
-            println!("modeld: restore publication outcome unknown; restarting");
-            return Err(Error::Unavailable);
-        }
         println!(
             "modeld: restored {} records from {}; restarting",
             records, path
@@ -586,8 +761,9 @@ impl Service {
         next_revision(edit, edit.id, current, session, grant, g.generation)
     }
 
-    /// Stamps `rec` (ADR-0022: the wall clock now, `why`), then appends and applies it.
-    fn commit(&mut self, mut rec: Record) -> Result<(u64, u64), Error> {
+    /// Stamps `rec` (ADR-0022: the wall clock now, `why`) and checks it: the record, its
+    /// frame and the head after it.
+    fn prepare(&self, mut rec: Record) -> Result<(Record, Vec<u8>, Digest), Error> {
         // No clock (or a failing one): 0, "time not recorded"; a commit is never refused for it.
         // The pieces of a bundle are not dated: the import that follows is.
         let dated = !matches!(rec.change, Change::ImportPart { .. });
@@ -614,6 +790,18 @@ impl Service {
         let (bytes, head) = journal::frame(&self.head, &rec);
         if !journal::fits(&bytes) {
             return Err(Error::Malformed);
+        }
+        Ok((rec, bytes, head))
+    }
+
+    /// Prepares `rec`, then appends and applies it.
+    fn commit(&mut self, rec: Record) -> Result<(u64, u64), Error> {
+        if self.failed {
+            return Err(Error::Unavailable);
+        }
+        let (rec, mut bytes, head) = self.prepare(rec)?;
+        if let Some(v) = &self.vault {
+            bytes = v.key.seal(&bytes, &mut random)?;
         }
         if !journal_room(self.end + rec.leaves_free(), bytes.len()) {
             println!("modeld: the journal is full ({} bytes); refused", self.end);
@@ -680,8 +868,21 @@ impl Service {
         };
         self.why = (source, reason);
         // A restore is the way back from a journal that cannot be served.
-        if let Request::RestoreBackup { path, head } = &req {
-            return self.restore_backup(s, path, head);
+        match &req {
+            Request::RestoreBackup {
+                path,
+                head,
+                recovery,
+            } => return self.restore_backup(s, path, head, recovery),
+            Request::CheckBackup { path, recovery } => {
+                let (_, r) = self.read_backup(s, path, recovery)?;
+                return Ok(Reply::Checked {
+                    head: r.head,
+                    records: r.records,
+                    objects: r.store.objects.len() as u64,
+                });
+            }
+            _ => {}
         }
         if self.failed {
             return Err(Error::Unavailable);
@@ -1894,7 +2095,7 @@ impl Service {
                 Ok(Reply::Done)
             }
             Request::Backup { offset } => self.backup(s, offset),
-            Request::RestoreBackup { .. } => Err(Error::Malformed),
+            Request::RestoreBackup { .. } | Request::CheckBackup { .. } => Err(Error::Malformed),
             Request::List => Ok(self.listing(s, "")),
             // ponytail: a linear scan of every current text per query; an index (derived,
             // rebuilt from the journal) when stores outgrow it.
@@ -2164,30 +2365,49 @@ impl Service {
         Ok(())
     }
 
-    /// The first half of a request on a login channel (ADR-0027).
-    fn login(&mut self, req: LoginRequest) -> Begun<LoginAnswer> {
+    /// The first half of a request on a login channel (ADR-0027); `offer` is the channel's.
+    fn login(&mut self, req: LoginRequest, offer: &mut Option<Offer>) -> Begun<LoginAnswer> {
         let refuse = |e| Begun::Answer((LoginReply::Failed(e), None));
-        if self.failed {
+        let kept = offer.take();
+        let locked = self.locked.is_some();
+        if self.failed && !locked {
             return refuse(Error::Unavailable);
+        }
+        // Every way in counts and waits alike.
+        let wait = self.login_after.saturating_sub(monotonic());
+        let tries = matches!(
+            req,
+            LoginRequest::Login { .. } | LoginRequest::Recover { .. }
+        );
+        if tries && wait > 0 {
+            return Begun::Answer((refused(wait), None));
         }
         match req {
             LoginRequest::State => Begun::Answer((
                 LoginReply::State {
-                    accounts: self.store.acl.enforced(),
+                    accounts: locked || self.store.acl.enforced(),
+                    locked,
                 },
                 None,
             )),
-            LoginRequest::FirstAccount { .. } if self.store.acl.enforced() => refuse(Error::Denied),
+            LoginRequest::Kept => match kept {
+                Some(o) => Begun::Answer(self.sealed(o)),
+                None => refuse(Error::Malformed),
+            },
+            LoginRequest::FirstAccount { .. } if locked || self.store.acl.enforced() => {
+                refuse(Error::Denied)
+            }
             LoginRequest::FirstAccount { name, password } => {
                 if !mbos_model::acl::valid_person(&name) {
                     return refuse(Error::Malformed);
                 }
-                new_hash(password, |salt| Step::First(name, salt)).map_or_else(refuse, Begun::Hash)
+                new_hash(password, |salt, p| Step::First(name, salt, p))
+                    .map_or_else(refuse, Begun::Hash)
             }
             LoginRequest::Login { name, password } => {
-                let wait = self.login_after.saturating_sub(monotonic());
-                if wait > 0 {
-                    return Begun::Answer((refused(wait), None));
+                if let Some(h) = &self.locked {
+                    // Which place it opens, if any, says who it is.
+                    return Begun::Hash(opening(h, &name, password, Step::Unlock));
                 }
                 // The same work whether or not the name exists, so time says nothing.
                 let found = self.store.acl.by_name(&name);
@@ -2195,62 +2415,206 @@ impl Service {
                     ([0; 16], mbos_model::password::ITERATIONS, [0; 32]),
                     |(_, a)| (a.salt, a.iterations, a.hash),
                 );
+                let enabled = found.is_some_and(|f| f.1.enabled);
                 Begun::Hash(Hash {
-                    password,
+                    password: password.clone(),
                     salt,
                     iterations,
-                    step: Step::Login(found.map(|f| f.0), found.is_some_and(|f| f.1.enabled), hash),
+                    step: Step::Login(found.map(|f| f.0), enabled, hash, password),
                 })
+            }
+            LoginRequest::Recover { key, password } => {
+                if !mbos_model::password::acceptable(&password) {
+                    return refuse(Error::Malformed);
+                }
+                let header = self.locked.as_ref();
+                let header = header.or(self.vault.as_ref().map(|v| &v.header));
+                let Some(key) = header.and_then(|h| h.recover(&key)) else {
+                    return Begun::Answer(self.wrong(0));
+                };
+                if locked && let Err(e) = self.unlock(key) {
+                    return refuse(e);
+                }
+                let all = &self.store.acl.accounts;
+                let Some(admin) = all.iter().find(|(_, a)| a.admin && a.enabled) else {
+                    return refuse(Error::NotFound);
+                };
+                let admin = *admin.0;
+                new_hash(password, |salt, p| Step::New(admin, salt, p))
+                    .map_or_else(refuse, Begun::Hash)
             }
         }
     }
 
+    /// Counts a wrong password, of `principal` if known, and says how long the next waits.
+    fn wrong(&mut self, principal: u32) -> LoginAnswer {
+        let delay = if self.locked.is_some() {
+            self.guesses = self.guesses.saturating_add(1);
+            mbos_model::acl::delay(self.guesses)
+        } else {
+            self.why = ("system".into(), Default::default());
+            // A full journal still refuses the login; the delay then cannot grow.
+            let _ = self.commit(Record {
+                stamp: None,
+                principal: SYSTEM,
+                change: Change::LoginFailed { principal },
+            });
+            self.store.acl.login_delay()
+        };
+        self.login_after = monotonic() + delay;
+        (refused(delay), None)
+    }
+
+    /// Seals the journal as offered, then begins the session.
+    fn sealed(&mut self, o: Offer) -> LoginAnswer {
+        self.why = ("system".into(), Default::default());
+        // Another window did it meanwhile.
+        if self.vault.is_some() || (o.account.is_some() && self.store.acl.enforced()) {
+            return (LoginReply::Failed(Error::Denied), None);
+        }
+        let rec = o.account.map(|change| Record {
+            stamp: None,
+            principal: SYSTEM,
+            change,
+        });
+        match self.reseal(o.vault, rec) {
+            Ok(()) => {
+                println!("modeld: the journal is sealed from now on");
+                self.session(o.principal)
+            }
+            Err(e) => (LoginReply::Failed(e), None),
+        }
+    }
+
     /// The second half: `hash` is what the password given comes to.
-    fn login_hashed(&mut self, step: Step, hash: [u8; 32]) -> LoginAnswer {
+    fn login_hashed(
+        &mut self,
+        step: Step,
+        hash: [u8; 32],
+        offer: &mut Option<Offer>,
+    ) -> Begun<LoginAnswer> {
+        let answer = |e| Begun::Answer((LoginReply::Failed(e), None));
         self.why = ("system".into(), Default::default());
         match step {
-            Step::First(name, salt) => {
-                let principal = mbos_model::acl::FIRST_PRINCIPAL;
-                let created = self.commit(Record {
-                    stamp: None,
-                    principal: SYSTEM,
-                    change: Change::Account {
-                        principal,
-                        name,
-                        admin: true,
-                        salt,
-                        iterations: mbos_model::password::ITERATIONS,
-                        hash,
-                    },
+            Step::Unlock => {
+                let Some(h) = &self.locked else {
+                    // Another window opened it meanwhile: its accounts decide now.
+                    return Begun::Answer((refused(0), None));
+                };
+                let Some((p, key)) = h.open(&hash) else {
+                    return Begun::Answer(self.wrong(0));
+                };
+                if let Err(e) = self.unlock(key) {
+                    return answer(e);
+                }
+                let known = self.store.acl.accounts.get(&p);
+                if !known.is_some_and(|a| a.enabled) {
+                    return Begun::Answer(self.wrong(p));
+                }
+                Begun::Answer(self.session(p))
+            }
+            Step::First(name, salt, password) => {
+                let account = Change::Account {
+                    principal: mbos_model::acl::FIRST_PRINCIPAL,
+                    name: name.clone(),
+                    admin: true,
+                    salt,
+                    iterations: mbos_model::password::ITERATIONS,
+                    hash,
+                };
+                let p = mbos_model::acl::FIRST_PRINCIPAL;
+                match Header::new(&mut random) {
+                    Ok(h) => Begun::Hash(opening(&h.clone(), &name, password, {
+                        Step::Seal(h, p, Some(account))
+                    })),
+                    Err(e) => answer(e),
+                }
+            }
+            Step::Seal(mut header, principal, account) => {
+                let made = Key::new(&mut random).and_then(|key| {
+                    header.put(principal, &hash, &key, &mut random)?;
+                    let written = header.add_recovery(&key, &mut random)?;
+                    Ok((Vault { header, key }, written))
                 });
-                match created {
-                    Ok(_) => self.session(principal),
-                    // Another window made it meanwhile.
-                    Err(Error::Malformed) => (LoginReply::Failed(Error::Denied), None),
-                    Err(e) => (LoginReply::Failed(e), None),
-                }
-            }
-            Step::Login(found, enabled, stored) => {
-                let right = mbos_model::password::same(&hash, &stored);
-                match found {
-                    Some(p) if enabled && right => self.session(p),
-                    _ => {
-                        // A full journal still refuses the login; the delay then cannot grow.
-                        let _ = self.commit(Record {
-                            stamp: None,
-                            principal: SYSTEM,
-                            change: Change::LoginFailed {
-                                principal: found.unwrap_or(0),
-                            },
+                match made {
+                    Ok((vault, key)) => {
+                        *offer = Some(Offer {
+                            vault,
+                            account,
+                            principal,
                         });
-                        let delay = self.store.acl.login_delay();
-                        self.login_after = monotonic() + delay;
-                        (refused(delay), None)
+                        Begun::Answer((LoginReply::Recovery { key }, None))
                     }
+                    Err(e) => answer(e),
                 }
             }
-            _ => (LoginReply::Failed(Error::Malformed), None),
+            Step::Login(found, enabled, stored, password) => {
+                let right = mbos_model::password::same(&hash, &stored);
+                let Some(p) = found.filter(|_| enabled && right) else {
+                    return Begun::Answer(self.wrong(found.unwrap_or(0)));
+                };
+                let name = self.store.acl.accounts[&p].name.clone();
+                match &self.vault {
+                    // A person from before journals were sealed gets their place now.
+                    Some(v) if !v.header.has(p) => {
+                        Begun::Hash(opening(&v.header, &name, password, Step::Slot(p)))
+                    }
+                    None if self.store.acl.is_admin(p) => match Header::new(&mut random) {
+                        Ok(h) => Begun::Hash(opening(&h.clone(), &name, password, {
+                            Step::Seal(h, p, None)
+                        })),
+                        Err(e) => answer(e),
+                    },
+                    _ => Begun::Answer(self.session(p)),
+                }
+            }
+            Step::Slot(p) => {
+                if let Err(e) = self.place(p, &hash, None) {
+                    println!("modeld: no place in the header for a person yet: {:?}", e);
+                }
+                Begun::Answer(self.session(p))
+            }
+            Step::New(p, salt, password) => {
+                // Only the recovery key leads here on a login channel.
+                let change = password_change(p, salt, hash);
+                let name = self.store.acl.accounts.get(&p).map(|a| a.name.clone());
+                match (&self.vault, name) {
+                    (Some(v), Some(n)) => {
+                        Begun::Hash(opening(&v.header, &n, password, Step::Place(p, change)))
+                    }
+                    _ => answer(Error::Unavailable),
+                }
+            }
+            Step::Place(p, change) => {
+                self.why = ("recovery".into(), Default::default());
+                if let Err(e) = self.place(p, &hash, Some((p, change))) {
+                    return answer(e);
+                }
+                println!("modeld: a new password was set with the recovery key");
+                self.why = ("system".into(), Default::default());
+                Begun::Answer(self.session(p))
+            }
+            _ => answer(Error::Malformed),
         }
+    }
+
+    /// Gives `p` the place that `kek` opens, together with a change and who makes it.
+    fn place(
+        &mut self,
+        p: u32,
+        kek: &[u8; 32],
+        change: Option<(u32, Change)>,
+    ) -> Result<(), Error> {
+        let v = self.vault.as_ref().ok_or(Error::Unavailable)?;
+        let mut header = v.header.clone();
+        header.put(p, kek, &v.key, &mut random)?;
+        let key = v.key.copy();
+        let rec = change.map(|(principal, change)| Record {
+            stamp: None,
+            principal,
+            change,
+        });
+        self.reseal(Vault { header, key }, rec)
     }
 
     /// The first half of adding an account or changing one's own password.
@@ -2267,7 +2631,7 @@ impl Service {
                 if !self.store.acl.is_admin(p) {
                     return Err(Error::Denied);
                 }
-                new_hash(password, |salt| Step::Add(name, salt))
+                new_hash(password, |salt, p| Step::Add(name, salt, p))
             }
             Request::ChangePassword { old, new } => {
                 let a = self.store.acl.accounts.get(&p).ok_or(Error::Denied)?;
@@ -2289,6 +2653,7 @@ impl Service {
     }
 
     /// The second half; a change of password needs one more hash, of the new one.
+    /// Where the journal is sealed another one follows, for the place in its header.
     fn person_hashed(&mut self, s: Who, step: Step, hash: [u8; 32]) -> Begun<Result<Reply, Error>> {
         // The grant may have ended meanwhile.
         if self.failed || !self.writer(s) {
@@ -2296,8 +2661,7 @@ impl Service {
         }
         self.why = ("desktop".into(), Default::default());
         let p = s.session.principal;
-        let iterations = mbos_model::password::ITERATIONS;
-        let change = match step {
+        let (of, name, password, change) = match step {
             Step::Old(stored, new) => {
                 if !mbos_model::password::same(&hash, &stored) {
                     let t = self.tries.entry(p).or_default();
@@ -2306,41 +2670,46 @@ impl Service {
                     return Begun::Answer(Err(Error::Denied));
                 }
                 self.tries.remove(&p);
-                return match new_hash(new, Step::New) {
+                return match new_hash(new, |salt, new| Step::New(p, salt, new)) {
                     Ok(h) => Begun::Hash(h),
                     Err(e) => Begun::Answer(Err(e)),
                 };
             }
-            Step::New(salt) => Change::Password {
-                principal: p,
-                salt,
-                iterations,
-                hash,
-            },
-            Step::Add(name, salt) => Change::Account {
-                principal: self.store.acl.next_principal(),
-                name,
-                admin: false,
-                salt,
-                iterations,
-                hash,
-            },
+            Step::New(p, salt, password) => {
+                let name = self.store.acl.accounts.get(&p).map(|a| a.name.clone());
+                let change = password_change(p, salt, hash);
+                (p, name.unwrap_or_default(), password, change)
+            }
+            Step::Add(name, salt, password) => {
+                let principal = self.store.acl.next_principal();
+                let change = Change::Account {
+                    principal,
+                    name: name.clone(),
+                    admin: false,
+                    salt,
+                    iterations: mbos_model::password::ITERATIONS,
+                    hash,
+                };
+                (principal, name, password, change)
+            }
+            Step::Place(of, change) => {
+                // Someone else may have been added meanwhile: the record is checked again.
+                let reply = person_reply(&change);
+                let done = self.place(of, &hash, Some((p, change)));
+                return Begun::Answer(done.map(|()| reply));
+            }
             _ => return Begun::Answer(Err(Error::Malformed)),
         };
-        let reply = match &change {
-            Change::Account { principal, .. } => Reply::Account {
-                principal: *principal,
-            },
-            _ => Reply::Done,
-        };
-        Begun::Answer(
-            self.commit(Record {
-                stamp: None,
-                principal: p,
-                change,
-            })
-            .map(|_| reply),
-        )
+        if let Some(v) = &self.vault {
+            return Begun::Hash(opening(&v.header, &name, password, Step::Place(of, change)));
+        }
+        let reply = person_reply(&change);
+        let made = self.commit(Record {
+            stamp: None,
+            principal: p,
+            change,
+        });
+        Begun::Answer(made.map(|_| reply))
     }
 
     /// Records a successful login and the notice for the launcher.
@@ -2553,6 +2922,7 @@ impl Service {
                     pending: None,
                     job: None,
                     login: None,
+                    offer: None,
                 });
             }
             Control::BindLogin => {
@@ -2589,6 +2959,7 @@ impl Service {
                     pending: None,
                     job: None,
                     login: Some(Channel::from_handle(notify)),
+                    offer: None,
                 });
             }
             Control::Logout { principal } => {
@@ -2658,18 +3029,65 @@ fn keep(change: &mut Change, hidden: Properties) {
 }
 
 /// The hash a new password needs, with a fresh salt; `Unavailable` without randomness.
-fn new_hash(password: String, step: impl FnOnce([u8; 16]) -> Step) -> Result<Hash, Error> {
+fn new_hash(password: String, step: impl FnOnce([u8; 16], String) -> Step) -> Result<Hash, Error> {
     if !mbos_model::password::acceptable(&password) {
         return Err(Error::Malformed);
     }
     let mut salt = [0; 16];
-    vibe_rt::random::fill(&mut salt).map_err(|_| Error::Unavailable)?;
+    random(&mut salt)?;
     Ok(Hash {
-        password,
+        password: password.clone(),
         salt,
         iterations: mbos_model::password::ITERATIONS,
-        step: step(salt),
+        step: step(salt, password),
     })
+}
+
+/// The hash of `password` that opens `name`'s place in `h`.
+fn opening(h: &Header, name: &str, password: String, step: Step) -> Hash {
+    Hash {
+        password,
+        salt: h.salt_for(name),
+        iterations: h.iterations,
+        step,
+    }
+}
+
+fn password_change(principal: u32, salt: [u8; 16], hash: [u8; 32]) -> Change {
+    Change::Password {
+        principal,
+        salt,
+        iterations: mbos_model::password::ITERATIONS,
+        hash,
+    }
+}
+
+fn person_reply(change: &Change) -> Reply {
+    match change {
+        Change::Account { principal, .. } => Reply::Account {
+            principal: *principal,
+        },
+        _ => Reply::Done,
+    }
+}
+
+/// Everything in `file`, wherever it was read to before.
+fn read_whole(file: &File) -> vibe_rt::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    let mut buf = alloc::vec![0; CHUNK];
+    loop {
+        match file.read_at(&mut buf, bytes.len() as u64)? {
+            0 => return Ok(bytes),
+            n => bytes.extend_from_slice(&buf[..n]),
+        }
+    }
+}
+
+fn damaged(c: &journal::Corrupt) {
+    println!(
+        "modeld: journal damaged at byte {} ({:?}); refusing requests",
+        c.offset, c.error
+    );
 }
 
 /// A refused login, telling how many whole seconds remain before the next is checked.
@@ -2829,6 +3247,7 @@ fn delegate(
         pending: None,
         job: None,
         login: None,
+        offer: None,
     });
     Ok(h)
 }
@@ -2863,6 +3282,10 @@ fn main() {
     };
     let mut jobs = 0;
     let mut svc = Service::open(file, store);
+    if svc.locked.is_some() {
+        // The launcher may believe that someone is still logged in (`Control::locked`).
+        let _ = control.write(b"locked", &mut Vec::new());
+    }
     let mut conns: Vec<Conn> = Vec::new();
     let mut items = Vec::new();
     loop {
@@ -2913,7 +3336,9 @@ fn main() {
                 }
                 if conns[i].login.is_some() {
                     let (seq, begun) = match LoginRequest::decode(&buf) {
-                        Ok((seq, req)) if hs.is_empty() => (seq, svc.login(req)),
+                        Ok((seq, req)) if hs.is_empty() => {
+                            (seq, svc.login(req, &mut conns[i].offer))
+                        }
                         Ok((seq, _)) => (
                             seq,
                             Begun::Answer((LoginReply::Failed(Error::Malformed), None)),
@@ -2932,6 +3357,9 @@ fn main() {
                     };
                     if !answer_login(&mut conns[i], seq, answer) {
                         closed.push(i);
+                    }
+                    if svc.stop {
+                        return;
                     }
                     continue;
                 }
@@ -3057,7 +3485,13 @@ fn main() {
                 continue;
             };
             let kept = if conns[i].login.is_some() {
-                let answer = svc.login_hashed(step, hash);
+                let answer = match svc.login_hashed(step, hash, &mut conns[i].offer) {
+                    Begun::Hash(h) => match begin(&hasher, &mut conns[i], &mut jobs, seq, h) {
+                        Ok(()) => continue,
+                        Err(e) => (LoginReply::Failed(e), None),
+                    },
+                    Begun::Answer(a) => a,
+                };
                 answer_login(&mut conns[i], seq, answer)
             } else {
                 let reply = match svc.person_hashed(conns[i].who, step, hash) {
@@ -3072,6 +3506,9 @@ fn main() {
             };
             if !kept {
                 conns.remove(i);
+            }
+            if svc.stop {
+                return;
             }
         }
         // Last: a bind or revocation changes `conns`, which `items[FIXED..]` indexes above.

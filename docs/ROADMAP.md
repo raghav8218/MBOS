@@ -330,3 +330,17 @@ The release files of the entry above are superseded: nothing had been signed. Bu
 |---|---|
 | `mbos-v0.5.0-research.1-arm64-kernel.bin` | `76c36216126386e4a027e1a63a5363c093d25b317c36316a19ae9ba1d42c7aa4` |
 | `mbos-v0.5.0-research.1-arm64-system.img` | `4513bcb34af08bfbb249aebda4b57bf293aed527b8b464aad00470b91aeb4d00` |
+
+Launch prepared, up to the owner's acts (2026-12-24, [work order](claude-prompt-launch.md), [pack](launch-pack.md)). Nothing signed, tagged, published or posted; no repository setting changed. No change to the model, the service, the kernel or a trust boundary. The kitchen thread now holds the story the documents tell: the budget has an amount, a report follows it, a contract keeps the revision agreed. The release carries it as an image of its own, started by `boot.sh --demo`, and the README opens with that path. The hero, the social preview and the reel come from one recording of that image in QEMU, cut and enlarged, and were looked at before use.
+
+Evidence, commit `ede5e7b`, [ARM64 run 51525387265](https://github.com/timetravel0/MBOS/actions/runs/51525387265), both jobs green: 153 model host tests, 5 random, 9 passing oracles of the Challenge Suite (14 fail, no scenario passes as a whole), MBOS MODEL ACCEPTANCE PASS (223 checks), desktop e2e 718 checks (301 MBOS), kitchen thread 29 (23 before; new: the question before the budget changes, revision 3, the report live and the contract pinned at revision 2, all again in the journal read from the disk). Screenshot of that run inspected: mbos-thread-demo-impact. The commit of this entry changes this file only and has a complete run of its own before it is merged.
+
+The run before this work on `master`, [51490589682](https://github.com/timetravel0/MBOS/actions/runs/51490589682) at `9fcde79`, was red: in the job that tests the unmodified upstream, `sched::tests::second_woken_thread_preempts_once_due` woke 12,197 μs late. Its MBOS job was green. The same upstream revision passed before and after; a shared runner that stalled is the likely cause, not shown. The test is not changed and can fail again.
+
+Release files built from a clean clone at `bf4cc45`, a local commit with the same `arm64/` as `ede5e7b`: two builds, same bytes, one machine (x86-64 Linux). The kernel and system image are those of the entry above; new:
+
+| File | SHA-256 |
+|---|---|
+| `mbos-v0.5.0-research.1-arm64-demo.img` | `4825af188391dcc28e2d71a51ecab823ff8901a0a1c4d913d1d6c523b3a0d62e` |
+
+The commands of the README, run in an empty directory with these files served locally: 7 of 7 digests OK, first document on the screen after 15 s, against 4 min 25 s from source on the same host (table in the pack). Residual, not closed: the download address answers 404 until the owner publishes; macOS, Apple Silicon and ARM hosts not tried; no demo in a browser; the demo texts are Italian; the Editor saves without naming what follows; two disabled buttons in Thread; no outside person has followed the path or reviewed the trust boundaries.

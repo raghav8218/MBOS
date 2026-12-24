@@ -1,9 +1,37 @@
 # MBOS — Model-Based Operating System
 
-**One source of truth for your data, your documents and the system that runs them.**
+**Your operating system stores files. MBOS knows what your information
+means, what it depends on, and who approved it.**
 
-MBOS is a research operating environment. Its question: what if the operating system itself
-knew *what your information means and how it is connected*, instead of only storing files?
+![MBOS desktop, recorded in QEMU. The amount of a budget is changed from 50000 to 60000; before
+saving, a question names the two documents that follow it; the budget is saved as revision 3; the
+report's live link now leads to revision 3, the contract stays pinned to revision 2; the Thread
+view shows what the budget rests on and what depends on it.](docs/assets/mbos-hero.gif)
+
+<sub>Real capture of the desktop in QEMU, cut and enlarged; the captions are added below the
+picture.</sub>
+
+MBOS is a research operating environment for people tired of copies. Every
+piece of information is a **model object** with an identity, an owner and a
+history, kept in one append-only, hash-chained, encrypted journal — the
+authoritative source of truth (ASOT).
+
+- **Documents link to information instead of copying it.** A report follows
+  the current revision; a contract pins the revision that was agreed.
+- **Impact before change.** Ask "what depends on this?" and see the answer,
+  direct and transitive, before committing a change in Documents.
+- **Approval is built in.** A governed document changes only through a
+  proposal another person reads whole and approves. Agents propose;
+  persons decide.
+- **History that adds up.** Who changed what, when, with what authority —
+  and any past state can be rebuilt, compared and restored.
+
+**What it is not:** production software, a security product, or its own kernel. It runs only in QEMU,
+on a pinned [vibeOS](docs/ARM64_INTEGRATION.md); the compositor is trusted, files in Home are not
+encrypted, programs have no sandbox. [All the limits](docs/RELEASE_NOTES.md#known-limits).
+
+[Try it](#try-it) · [Usage](docs/USAGE.md) · [Threat model](docs/THREAT_MODEL.md) ·
+[Evidence](docs/ROADMAP.md)
 
 ## The problem
 
@@ -27,8 +55,8 @@ history, stored in one **append-only journal**: the authoritative source of trut
 - **Impact before change.** Ask "what depends on this?" and get a preview before committing.
 - **Applications share objects, not copies.** Documents, the Editor and Thread open the same
   object through one model service that checks every request.
-- **AI is a proposer, not an authority.** Agents can read what they are granted and propose
-  changes; a person approves them.
+- **An agent is a proposer, not an authority.** Agents can read what they are granted and propose
+  changes; a person approves them. The agent of today is a script, without an AI model.
 
 ```text
 budget, revision 1 (50 000)  ◄── report    live link: leads to revision 1
@@ -80,7 +108,8 @@ bash arm64/run.sh --thread-demo
 - Not production software and not a security product: a research prototype.
 - Not its own kernel: it runs on a pinned upstream ARM64 kernel and runtime (vibeOS).
 - Not a fully encrypted disk: documents and their history are, files in Home are not. The
-  compositor is trusted to say who is at the desk.
+  compositor is trusted to say who is at the desk. Programs have no sandbox.
+- Not tried on real hardware: QEMU only.
 - Not a claim that its individual mechanisms are new. The hypothesis is that integrating them
   into one operating environment gives measurable benefits.
 

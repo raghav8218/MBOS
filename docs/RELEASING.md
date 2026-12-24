@@ -58,3 +58,16 @@ gh release create v0.5.0-research.1 --prerelease --title "MBOS v0.5.0-research.1
 Expected from the verification: `Good "mbos-release" signature`. `git tag -s` uses the key in
 `user.signingkey` (with `gpg.format ssh` for an SSH key). Publish the public key where people already know you, not only beside
 the files it signs.
+
+## Exception recorded: v0.5.0-research.1 ships unsigned
+
+By the owner's explicit decision on 2026-12-24, the first research
+prerelease, `v0.5.0-research.1`, is published **without a signature**: the
+signing key is the owner's alone, no agent holds it, and the owner chose
+not to delay the prerelease for it. What stands in its place is the
+evidence above: the release files built twice from a clean clone of the
+tagged commit with identical bytes, digests recorded in
+[ROADMAP](ROADMAP.md), and `SHA256SUMS` beside the files — anyone can
+rebuild and compare. That proves the files match the source; it does not
+prove who published them. Signing, exactly as in step 3, starts with the
+next release; this exception does not extend to it.

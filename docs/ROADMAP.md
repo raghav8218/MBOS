@@ -344,3 +344,16 @@ Release files built from a clean clone at `bf4cc45`, a local commit with the sam
 | `mbos-v0.5.0-research.1-arm64-demo.img` | `4825af188391dcc28e2d71a51ecab823ff8901a0a1c4d913d1d6c523b3a0d62e` |
 
 The commands of the README, run in an empty directory with these files served locally: 7 of 7 digests OK, first document on the screen after 15 s, against 4 min 25 s from source on the same host (table in the pack). Residual, not closed: the download address answers 404 until the owner publishes; macOS, Apple Silicon and ARM hosts not tried; no demo in a browser; the demo texts are Italian; the Editor saves without naming what follows; two disabled buttons in Thread; no outside person has followed the path or reviewed the trust boundaries.
+
+Prerelease published unsigned, by the owner's decision (2026-12-24). The
+owner authorised publishing `v0.5.0-research.1` as a GitHub prerelease
+without his signature — the key is his alone and no agent holds it — with
+checksums and the reproducible build as the evidence, and signing from the
+next release ([RELEASING](RELEASING.md)). Before publishing, the release
+was rebuilt from a clean clone of `3fc42ca` on a second x86-64 Linux
+machine: two builds, same bytes, and the digests match the ones recorded
+above (kernel `76c36216…`, system `4513bcb3…`, demo `4825af18…`). The tag
+points at `3fc42ca`, the commit that was built. Residual, not closed: no
+signature on this prerelease; the QEMU walkthrough was not repeated on the
+publishing machine (no QEMU there), so it rests on the walkthrough and the
+green ARM64 run recorded above.
